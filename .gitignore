@@ -1,0 +1,4 @@
+# Unused local sample images
+assets/
+.DS_Store
+Thumbs.db

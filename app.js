@@ -1,0 +1,2041 @@
+/* ==========================================================================
+   Owner2Tenant — Application Logic (Zero Fake Data + Supabase Ready)
+   - Starts completely empty: displays only homes actually listed by landlords
+   - Auto-connects to Supabase when supabase-config.js has URL + anonKey
+   - Fixes landlord refresh redirect, Spam masking/blocking & profile rules
+   - Strict XSS escaping, URL sanitization & SHA-256 demo fallback auth
+   ========================================================================== */
+
+'use strict';
+
+// Bumped to v3 so previously cached fake/demo browser data never appears
+const KEYS = {
+  LISTINGS: 'o2t_listings_v3',
+  CONTACTS: 'o2t_contacts_v3',
+  USER: 'o2t_user_v3',
+  ACCOUNTS: 'o2t_accounts_v3',
+  REQUESTS: 'o2t_requests_v3',
+  EMAILS: 'o2t_emails_v3',
+};
+
+const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+const CATEGORIES = [
+  { id: 'ALL', label: 'All Homes', icon: '🏠' },
+  { id: 'PETS', label: 'Pet Friendly', icon: '🐾' },
+  { id: 'RENOVATED', label: 'Newly Renovated', icon: '✨' },
+  { id: 'METRO', label: 'Near Metro', icon: '🚇' },
+  { id: 'IMMEDIATE', label: 'Ready to Move', icon: '⚡' },
+  { id: 'GATED', label: 'Gated Society', icon: '🛡️' },
+  { id: 'BACHELORS', label: 'Bachelors OK', icon: '🔑' },
+  { id: 'VEG', label: 'Pure Veg', icon: '🌿' },
+];
+
+// ==========================================================================
+// Supabase Client Initialization (only active when configured)
+// ==========================================================================
+
+const supaCfg = window.O2T_SUPABASE_CONFIG || {};
+const isSupabaseConfigured = Boolean(
+  supaCfg.url &&
+  supaCfg.anonKey &&
+  typeof supaCfg.url === 'string' &&
+  supaCfg.url.startsWith('https://') &&
+  window.supabase &&
+  typeof window.supabase.createClient === 'function'
+);
+
+const supa = isSupabaseConfigured
+  ? window.supabase.createClient(supaCfg.url, supaCfg.anonKey)
+  : null;
+
+// ==========================================================================
+// Security & Utility Helpers
+// ==========================================================================
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function normalizeEmail(email) {
+  return String(email ?? '').trim().toLowerCase();
+}
+
+function sanitizePhotoUrl(rawUrl) {
+  const value = String(rawUrl ?? '').trim();
+  if (!value) return '';
+  if (/^data:image\/(jpeg|png|webp);base64,/i.test(value)) {
+    return value;
+  }
+  try {
+    const parsed = new URL(value, window.location.href);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return value;
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function formatINR(num) {
+  return '₹' + Number(num || 0).toLocaleString('en-IN');
+}
+
+function formatTimeLabel(isoOrText) {
+  if (!isoOrText) return 'Just now';
+  const d = new Date(isoOrText);
+  if (Number.isNaN(d.getTime())) return String(isoOrText);
+  return d.toLocaleString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function loadLocal(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveLocal(key, data) {
+  try {
+    localStorage.setItem(key, JSON.stringify(data));
+  } catch {
+    // Quota exceeded or restricted storage
+  }
+}
+
+async function hashPassword(password) {
+  const salted = `o2t_v3_salt::${password}`;
+  if (window.crypto && window.crypto.subtle && window.TextEncoder) {
+    const encoded = new TextEncoder().encode(salted);
+    const buffer = await window.crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(buffer))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  let h1 = 0xdeadbeef ^ salted.length;
+  let h2 = 0x41c6ce57 ^ salted.length;
+  for (let i = 0; i < salted.length; i++) {
+    const ch = salted.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 'fb_' + (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+}
+
+// Mask internal "Spam" status so reported tenants only ever see "Closed"
+function tenantVisibleStatus(status) {
+  return status === 'Spam' ? 'Closed' : status;
+}
+
+function isProfileAllowedForProperty(profile, property) {
+  const rules = property?.rules || {};
+  if (profile === 'Family') return Boolean(rules.family);
+  if (profile === 'Working Professionals') return Boolean(rules.workingProfessionals ?? rules.bachelors);
+  if (profile === 'Bachelors' || profile === 'Students') return Boolean(rules.bachelors);
+  return false;
+}
+
+// ==========================================================================
+// Application State (Always starts empty — zero seeded fake details)
+// ==========================================================================
+
+let listings = supa ? [] : loadLocal(KEYS.LISTINGS, []);
+let contactsByProperty = supa ? {} : loadLocal(KEYS.CONTACTS, {});
+let currentUser = supa ? null : loadLocal(KEYS.USER, null);
+let accounts = supa ? [] : loadLocal(KEYS.ACCOUNTS, []);
+let requests = supa ? [] : loadLocal(KEYS.REQUESTS, []);
+let emailLogs = supa ? [] : loadLocal(KEYS.EMAILS, []);
+
+let activeMode = 'tenant';
+let authTab = 'signin';
+let activeCategory = 'ALL';
+let activeInboxFilter = 'ALL';
+let selectedPropertyId = null;
+let pendingPropertyId = null;
+let confirmCallback = null;
+let uploadedPhotoDataUrl = '';
+let uploadedPhotoFile = null;
+
+// ==========================================================================
+// Supabase Row Mappers & Data Sync
+// ==========================================================================
+
+function mapPropertyRow(row) {
+  return {
+    id: row.id,
+    ownerId: row.owner_id,
+    title: row.title,
+    locality: row.locality,
+    pincode: row.pincode,
+    bhk: row.bhk,
+    areaSqft: row.area_sqft,
+    furnishing: row.furnishing,
+    rent: row.rent,
+    deposit: row.deposit,
+    maintenance: row.maintenance || 0,
+    availableFrom: row.available_from || 'Immediate',
+    photo: row.photo_url || '',
+    rules: {
+      family: Boolean(row.rule_family),
+      workingProfessionals: Boolean(row.rule_working_professionals),
+      bachelors: Boolean(row.rule_bachelors),
+      pets: Boolean(row.rule_pets),
+      vegOnly: Boolean(row.rule_veg_only),
+    },
+    features: {
+      nearMetro: Boolean(row.feat_near_metro),
+      newlyRenovated: Boolean(row.feat_newly_renovated),
+      gatedSociety: Boolean(row.feat_gated_society),
+    },
+    description: row.description,
+    ownerName: row.owner_name,
+    status: row.status || 'Available',
+    verifiedOwner: Boolean(row.verified_owner),
+  };
+}
+
+function mapRequestRow(row, propertyMap) {
+  const prop = propertyMap.get(row.property_id);
+  return {
+    id: row.id,
+    propertyId: row.property_id,
+    propertyTitle: prop ? prop.title : 'Listing',
+    propertyLocality: prop ? `${prop.locality} (${prop.pincode})` : '',
+    ownerId: row.owner_id,
+    tenantId: row.tenant_id,
+    tenantName: row.tenant_name,
+    tenantEmail: row.tenant_email,
+    timeline: row.timeline,
+    profile: row.occupant_profile,
+    slot: row.visit_slot,
+    budgetConfirmed: Boolean(row.budget_confirmed),
+    note: row.intro_note,
+    status: row.status,
+    createdAt: formatTimeLabel(row.created_at),
+  };
+}
+
+async function hydrateFromSupabase() {
+  if (!supa) return;
+
+  const { data: sessionData } = await supa.auth.getSession();
+  const sessionUser = sessionData?.session?.user || null;
+
+  if (sessionUser) {
+    const { data: prof } = await supa
+      .from('profiles')
+      .select('id, full_name, email, role')
+      .eq('id', sessionUser.id)
+      .maybeSingle();
+
+    if (prof) {
+      currentUser = {
+        id: prof.id,
+        name: prof.full_name,
+        email: prof.email,
+        role: prof.role,
+      };
+    } else {
+      currentUser = null;
+    }
+  } else {
+    currentUser = null;
+  }
+
+  const { data: propRows, error: propErr } = await supa
+    .from('properties')
+    .select('*')
+    .order('created_at', { ascending: false });
+
+  if (propErr) {
+    showToast('Could not load listings from Supabase: ' + propErr.message, 'error');
+    listings = [];
+  } else {
+    listings = (propRows || []).map(mapPropertyRow);
+  }
+
+  const propMap = new Map(listings.map((p) => [p.id, p]));
+  contactsByProperty = {};
+  requests = [];
+  emailLogs = [];
+
+  if (currentUser) {
+    const { data: reqRows } = await supa
+      .from('visit_requests')
+      .select('*')
+      .order('created_at', { ascending: false });
+    requests = (reqRows || []).map((r) => mapRequestRow(r, propMap));
+
+    // RLS returns contacts ONLY for owner's listings or tenant's Accepted requests
+    const { data: contactRows } = await supa
+      .from('property_contacts')
+      .select('property_id, owner_email, owner_phone');
+    (contactRows || []).forEach((c) => {
+      contactsByProperty[c.property_id] = {
+        ownerEmail: c.owner_email,
+        ownerPhone: c.owner_phone,
+      };
+    });
+
+    const { data: noteRows } = await supa
+      .from('notifications')
+      .select('id, recipient_email, subject, body, created_at')
+      .order('created_at', { ascending: false });
+    emailLogs = (noteRows || []).map((n) => ({
+      id: n.id,
+      to: n.recipient_email,
+      subject: n.subject,
+      body: n.body,
+      time: formatTimeLabel(n.created_at),
+    }));
+  }
+}
+
+function updateBackendStatusBanner() {
+  const el = document.getElementById('backend-status-text');
+  const clearBtn = document.getElementById('footer-reset-demo-btn');
+  if (!el) return;
+  if (supa) {
+    el.innerHTML = 'Connected to <strong>Supabase</strong> (Auth, Postgres RLS &amp; Storage active). Only real landlord listings appear here.';
+    clearBtn?.classList.add('hidden');
+  } else {
+    el.innerHTML = 'Supabase is not connected yet — currently running empty in local browser storage. Add your project URL and anon key in <code>supabase-config.js</code> after running <code>supabase/schema.sql</code>.';
+    clearBtn?.classList.remove('hidden');
+  }
+}
+
+// ==========================================================================
+// Scoped Selectors
+// ==========================================================================
+
+function getMyOwnedListings() {
+  if (!currentUser || currentUser.role !== 'landlord') return [];
+  if (supa) return listings.filter((p) => p.ownerId === currentUser.id);
+  const email = normalizeEmail(currentUser.email);
+  return listings.filter((p) => normalizeEmail(p.ownerEmail) === email);
+}
+
+function getMyLandlordRequests() {
+  if (!currentUser || currentUser.role !== 'landlord') return [];
+  const ownedIds = new Set(getMyOwnedListings().map((p) => p.id));
+  if (supa) return requests.filter((r) => r.status !== 'Spam' && (ownedIds.has(r.propertyId) || r.ownerId === currentUser.id));
+  const email = normalizeEmail(currentUser.email);
+  return requests.filter(
+    (r) => r.status !== 'Spam' && (ownedIds.has(r.propertyId) || normalizeEmail(r.ownerEmail) === email)
+  );
+}
+
+function getMyTenantRequests() {
+  if (!currentUser || currentUser.role !== 'tenant') return [];
+  if (supa) return requests.filter((r) => r.tenantId === currentUser.id);
+  const email = normalizeEmail(currentUser.email);
+  return requests.filter((r) => normalizeEmail(r.tenantEmail) === email);
+}
+
+function getMyEmailLogs() {
+  if (!currentUser) return [];
+  const email = normalizeEmail(currentUser.email);
+  return emailLogs.filter((em) => normalizeEmail(em.to) === email);
+}
+
+// IMPORTANT: Includes 'Spam' so reported tenants stay blocked from re-applying
+function getTenantRequestForProperty(propertyId) {
+  if (!currentUser || currentUser.role !== 'tenant') return null;
+  if (supa) {
+    return requests.find((r) => r.propertyId === propertyId && r.tenantId === currentUser.id) || null;
+  }
+  const email = normalizeEmail(currentUser.email);
+  return (
+    requests.find((r) => r.propertyId === propertyId && normalizeEmail(r.tenantEmail) === email) || null
+  );
+}
+
+function getUnlockedContact(property) {
+  if (!property) return null;
+  if (supa) return contactsByProperty[property.id] || null;
+  if (contactsByProperty[property.id]) return contactsByProperty[property.id];
+  if (property.ownerEmail && property.ownerPhone) {
+    return { ownerEmail: property.ownerEmail, ownerPhone: property.ownerPhone };
+  }
+  return null;
+}
+
+// ==========================================================================
+// Modals, Drawers & Toasts
+// ==========================================================================
+
+function syncBodyScroll() {
+  const hasOpenOverlay = Array.from(document.querySelectorAll('.modal-backdrop, .drawer-backdrop')).some(
+    (el) => !el.classList.contains('hidden')
+  );
+  document.body.style.overflow = hasOpenOverlay ? 'hidden' : '';
+}
+
+function openModal(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.remove('hidden');
+  syncBodyScroll();
+  if (id === 'modal-login') {
+    resetPasswordVisibility();
+    setTimeout(() => document.getElementById('login-email')?.focus(), 40);
+  }
+}
+
+function closeModal(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.add('hidden');
+  if (id === 'modal-login' && !currentUser) pendingPropertyId = null;
+  syncBodyScroll();
+}
+
+function closeDrawerRequests() {
+  document.getElementById('drawer-requests')?.classList.add('hidden');
+  syncBodyScroll();
+}
+
+function openConfirmModal(title, message, confirmLabel, onConfirm) {
+  document.getElementById('confirm-title').textContent = title;
+  document.getElementById('confirm-message').textContent = message;
+  document.getElementById('btn-confirm-proceed').textContent = confirmLabel || 'Confirm';
+  confirmCallback = onConfirm;
+  openModal('modal-confirm');
+}
+
+function showToast(message, type = 'info') {
+  const container = document.getElementById('toast-container');
+  if (!container) return;
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  const span = document.createElement('span');
+  span.textContent = message;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = '✕';
+  btn.setAttribute('aria-label', 'Dismiss notification');
+  btn.addEventListener('click', () => el.remove());
+  el.append(span, btn);
+  container.appendChild(el);
+  setTimeout(() => el.remove(), 4400);
+}
+
+// ==========================================================================
+// Authentication (Supabase Auth OR clean local fallback)
+// ==========================================================================
+
+function renderAuthNav() {
+  const container = document.getElementById('auth-nav-container');
+  if (!container) return;
+
+  if (!currentUser) {
+    container.innerHTML = `
+      <button id="btn-header-login" type="button" class="login-btn">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+          <polyline points="22,6 12,13 2,6"></polyline>
+        </svg>
+        <span>Sign In</span>
+      </button>
+    `;
+    document.getElementById('btn-header-login')?.addEventListener('click', () => openModal('modal-login'));
+  } else {
+    const roleLabel = currentUser.role === 'landlord' ? 'Landlord' : 'Tenant';
+    container.innerHTML = `
+      <div class="user-pill">
+        <span class="user-role-tag">${escapeHtml(roleLabel)}</span>
+        <div class="user-meta">
+          <div class="user-meta-name">${escapeHtml(currentUser.name)}</div>
+          <div class="user-meta-email">${escapeHtml(currentUser.email)}</div>
+        </div>
+        <button id="btn-header-logout" type="button" class="logout-link">Log out</button>
+      </div>
+    `;
+    document.getElementById('btn-header-logout')?.addEventListener('click', handleLogout);
+  }
+  updateBadges();
+}
+
+function switchAuthTab(tab) {
+  authTab = tab;
+  const signinBtn = document.getElementById('auth-tab-signin');
+  const signupBtn = document.getElementById('auth-tab-signup');
+  const nameGroup = document.getElementById('auth-name-group');
+  const nameInput = document.getElementById('login-name');
+  const pwInput = document.getElementById('login-password');
+  const titleEl = document.getElementById('auth-modal-title');
+  const submitBtn = document.getElementById('auth-submit-btn');
+
+  hideAuthError();
+
+  if (tab === 'signin') {
+    signinBtn.classList.add('is-active');
+    signinBtn.setAttribute('aria-selected', 'true');
+    signupBtn.classList.remove('is-active');
+    signupBtn.setAttribute('aria-selected', 'false');
+    nameGroup.classList.add('hidden');
+    nameInput.required = false;
+    pwInput.autocomplete = 'current-password';
+    titleEl.textContent = 'Sign In to Owner2Tenant';
+    submitBtn.textContent = 'Sign In to Owner2Tenant';
+  } else {
+    signupBtn.classList.add('is-active');
+    signupBtn.setAttribute('aria-selected', 'true');
+    signinBtn.classList.remove('is-active');
+    signinBtn.setAttribute('aria-selected', 'false');
+    nameGroup.classList.remove('hidden');
+    nameInput.required = true;
+    pwInput.autocomplete = 'new-password';
+    titleEl.textContent = 'Create Owner2Tenant Account';
+    submitBtn.textContent = 'Create Account';
+  }
+}
+
+function resetPasswordVisibility() {
+  const input = document.getElementById('login-password');
+  const openEye = document.getElementById('eye-icon-open');
+  const closedEye = document.getElementById('eye-icon-closed');
+  const toggleBtn = document.getElementById('btn-toggle-pw');
+  if (!input) return;
+  input.type = 'password';
+  openEye?.classList.remove('hidden');
+  closedEye?.classList.add('hidden');
+  toggleBtn?.setAttribute('aria-label', 'Show password');
+}
+
+function togglePasswordVisibility() {
+  const input = document.getElementById('login-password');
+  const openEye = document.getElementById('eye-icon-open');
+  const closedEye = document.getElementById('eye-icon-closed');
+  const toggleBtn = document.getElementById('btn-toggle-pw');
+  if (!input) return;
+  if (input.type === 'password') {
+    input.type = 'text';
+    openEye?.classList.add('hidden');
+    closedEye?.classList.remove('hidden');
+    toggleBtn?.setAttribute('aria-label', 'Hide password');
+  } else {
+    resetPasswordVisibility();
+  }
+}
+
+function showAuthError(msg) {
+  const box = document.getElementById('login-error');
+  box.textContent = msg;
+  box.classList.remove('hidden');
+}
+
+function hideAuthError() {
+  const box = document.getElementById('login-error');
+  box.textContent = '';
+  box.classList.add('hidden');
+}
+
+async function handleAuthSubmit(e) {
+  e.preventDefault();
+  const submitBtn = document.getElementById('auth-submit-btn');
+  const name = document.getElementById('login-name').value.trim();
+  const email = normalizeEmail(document.getElementById('login-email').value);
+  const password = document.getElementById('login-password').value;
+  const role = document.querySelector('input[name="login-role"]:checked')?.value || 'tenant';
+
+  const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+  const blockedFake = ['test@test.com', 'fake@fake.com', 'a@a.com', 'abc@abc.com'];
+
+  if (!emailRegex.test(email) || blockedFake.includes(email)) {
+    showAuthError('Please enter a valid email address (e.g., name@gmail.com).');
+    return;
+  }
+  if (password.length < 6) {
+    showAuthError('Password must be at least 6 characters long.');
+    return;
+  }
+  if (authTab === 'signup' && name.length < 2) {
+    showAuthError('Please enter your full name (at least 2 characters).');
+    return;
+  }
+
+  submitBtn.disabled = true;
+  try {
+    if (supa) {
+      if (authTab === 'signup') {
+        const { data, error } = await supa.auth.signUp({
+          email,
+          password,
+          options: { data: { full_name: name, role } },
+        });
+        if (error) {
+          showAuthError(error.message);
+          return;
+        }
+        if (!data.session) {
+          hideAuthError();
+          closeModal('modal-login');
+          showToast('Account created! Please check your email to verify, then sign in.', 'success');
+          return;
+        }
+      } else {
+        const { error } = await supa.auth.signInWithPassword({ email, password });
+        if (error) {
+          showAuthError(error.message);
+          return;
+        }
+      }
+
+      await hydrateFromSupabase();
+      if (!currentUser) {
+        showAuthError('Could not load account profile. Ensure supabase/schema.sql was run.');
+        return;
+      }
+      if (currentUser.role !== role) {
+        const expected = currentUser.role === 'landlord' ? 'Landlord' : 'Tenant';
+        await supa.auth.signOut();
+        currentUser = null;
+        showAuthError(`This email is registered as a ${expected}. Select "${expected}" and try again.`);
+        return;
+      }
+    } else {
+      // Clean empty local storage fallback (until Supabase is connected)
+      const passwordHash = await hashPassword(password);
+      if (authTab === 'signup') {
+        if (accounts.find((a) => normalizeEmail(a.email) === email)) {
+          showAuthError('An account with this email already exists. Switch to Sign In.');
+          return;
+        }
+        const id = 'user-' + Date.now();
+        accounts.push({ id, name, email, passwordHash, role });
+        saveLocal(KEYS.ACCOUNTS, accounts);
+        currentUser = { id, name, email, role };
+        emailLogs.unshift({
+          id: 'em-' + Date.now(),
+          to: email,
+          subject: 'Welcome to Owner2Tenant',
+          body: `Hi ${name}, your local ${role} account (${email}) is ready. Connect Supabase for live sync and real emails.`,
+          time: 'Just now',
+        });
+      } else {
+        const match = accounts.find((a) => normalizeEmail(a.email) === email);
+        if (!match) {
+          showAuthError('No account found with this email. Switch to Create Account first.');
+          return;
+        }
+        if (match.passwordHash !== passwordHash) {
+          showAuthError('Incorrect password. Please try again.');
+          return;
+        }
+        if (match.role !== role) {
+          const expected = match.role === 'landlord' ? 'Landlord' : 'Tenant';
+          showAuthError(`This email is registered as a ${expected}. Select "${expected}" above.`);
+          return;
+        }
+        currentUser = { id: match.id, name: match.name, email: match.email, role: match.role };
+      }
+      saveLocal(KEYS.USER, currentUser);
+      saveLocal(KEYS.EMAILS, emailLogs);
+    }
+
+    hideAuthError();
+    document.getElementById('auth-form').reset();
+    const targetProperty = pendingPropertyId;
+    pendingPropertyId = null;
+
+    closeModal('modal-login');
+    renderAuthNav();
+    renderEmailLogs();
+    showToast(
+      `Signed in as ${currentUser.role === 'landlord' ? 'Landlord' : 'Tenant'} (${currentUser.email})`,
+      'success'
+    );
+
+    if (currentUser.role === 'landlord') {
+      switchMode('landlord');
+      syncLandlordFormEmail();
+    } else {
+      switchMode('tenant');
+      if (targetProperty) openPropertyDetail(targetProperty);
+    }
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+async function handleLogout() {
+  if (supa) {
+    await supa.auth.signOut();
+    requests = [];
+    emailLogs = [];
+    contactsByProperty = {};
+  }
+  currentUser = null;
+  pendingPropertyId = null;
+  selectedPropertyId = null;
+  if (!supa) saveLocal(KEYS.USER, null);
+
+  closeDrawerRequests();
+  closeModal('modal-detail');
+  closeModal('modal-visit');
+  closeModal('modal-email-log');
+  renderAuthNav();
+  switchMode('tenant');
+  showToast('Logged out successfully.', 'info');
+}
+
+function openRoleNotice(message) {
+  document.getElementById('role-notice-message').textContent = message;
+  openModal('modal-role-notice');
+}
+
+// ==========================================================================
+// Navigation & Badges
+// ==========================================================================
+
+function switchMode(mode) {
+  if (!currentUser && mode === 'landlord') {
+    const landlordRadio = document.querySelector('input[name="login-role"][value="landlord"]');
+    if (landlordRadio) landlordRadio.checked = true;
+    openModal('modal-login');
+    showToast('Please sign in as a Landlord to list properties or manage requests.', 'info');
+    return;
+  }
+
+  if (currentUser) {
+    if (mode === 'landlord' && currentUser.role === 'tenant') {
+      openRoleNotice(
+        'You are logged in as a Tenant. Please log out first and log in as a Landlord to list properties or manage requests.'
+      );
+      return;
+    }
+    if (mode === 'tenant' && currentUser.role === 'landlord') {
+      openRoleNotice(
+        'You are logged in as a Landlord. Please log out first and log in as a Tenant to browse and request visits.'
+      );
+      return;
+    }
+  }
+
+  activeMode = mode;
+  const tenantView = document.getElementById('view-tenant');
+  const landlordView = document.getElementById('view-landlord');
+  const tabTenant = document.getElementById('nav-tab-tenant');
+  const tabLandlord = document.getElementById('nav-tab-landlord');
+
+  if (mode === 'tenant') {
+    tenantView.classList.remove('hidden');
+    landlordView.classList.add('hidden');
+    tabTenant.classList.add('is-active');
+    tabTenant.setAttribute('aria-pressed', 'true');
+    tabLandlord.classList.remove('is-active');
+    tabLandlord.setAttribute('aria-pressed', 'false');
+    renderListings();
+  } else {
+    tenantView.classList.add('hidden');
+    landlordView.classList.remove('hidden');
+    tabLandlord.classList.add('is-active');
+    tabLandlord.setAttribute('aria-pressed', 'true');
+    tabTenant.classList.remove('is-active');
+    tabTenant.setAttribute('aria-pressed', 'false');
+    syncLandlordFormEmail();
+    renderLandlordInbox();
+    renderLandlordListings();
+    renderEmailLogs();
+  }
+  updateBadges();
+}
+
+function switchLandlordSubtab(sub) {
+  if (!currentUser || currentUser.role !== 'landlord') {
+    switchMode('landlord');
+    return;
+  }
+  ['inbox', 'list', 'listings', 'emails'].forEach((tab) => {
+    const panel = document.getElementById(`landlord-panel-${tab}`);
+    const btn = document.getElementById(`subtab-${tab}`);
+    const active = tab === sub;
+    panel.classList.toggle('hidden', !active);
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+  if (sub === 'list') syncLandlordFormEmail();
+  if (sub === 'inbox') renderLandlordInbox();
+  if (sub === 'listings') renderLandlordListings();
+  if (sub === 'emails') renderEmailLogs();
+}
+
+function updateBadges() {
+  const isLandlord = currentUser && currentUser.role === 'landlord';
+  const myOwned = isLandlord ? getMyOwnedListings() : [];
+  const myLandlordReqs = isLandlord ? getMyLandlordRequests() : [];
+  const myPending = myLandlordReqs.filter((r) => r.status === 'Pending').length;
+  const myAccepted = myLandlordReqs.filter((r) => r.status === 'Accepted').length;
+  const myEmails = getMyEmailLogs();
+  const myTenantReqs = getMyTenantRequests();
+
+  const toggleBadge = (id, count) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = String(count);
+    el.classList.toggle('hidden', !(count > 0));
+  };
+
+  toggleBadge('landlord-unread-badge', isLandlord ? myPending : 0);
+  toggleBadge('nav-email-badge', currentUser ? myEmails.length : 0);
+  toggleBadge('tenant-req-badge', currentUser?.role === 'tenant' ? myTenantReqs.length : 0);
+
+  const setText = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(val);
+  };
+  setText('subtab-inbox-count', myPending);
+  setText('subtab-listings-count', myOwned.length);
+  setText('subtab-emails-count', myEmails.length);
+  setText('kpi-listings', myOwned.length);
+  setText('kpi-pending', myPending);
+  setText('kpi-accepted', myAccepted);
+  setText('kpi-emails', myEmails.length);
+}
+
+// ==========================================================================
+// Tenant Discovery
+// ==========================================================================
+
+function renderCategoryChips() {
+  const container = document.getElementById('category-chips');
+  if (!container) return;
+  container.innerHTML = CATEGORIES.map((cat) => {
+    const active = activeCategory === cat.id;
+    return `
+      <button type="button" class="category-chip ${active ? 'is-active' : ''}" data-category="${escapeHtml(cat.id)}" aria-pressed="${active}">
+        <span aria-hidden="true">${cat.icon}</span>
+        <span>${escapeHtml(cat.label)}</span>
+      </button>
+    `;
+  }).join('');
+}
+
+function updateLocalityPills() {
+  const currentPin = document.getElementById('search-pincode').value;
+  document.querySelectorAll('#popular-localities .locality-pill').forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.pincode === currentPin);
+  });
+}
+
+function getFilteredListings() {
+  const pin = document.getElementById('search-pincode').value;
+  const bhk = document.getElementById('search-bhk').value;
+  const profile = document.getElementById('search-profile').value;
+  const keyword = document.getElementById('search-keyword').value.trim().toLowerCase();
+  const availableOnly = document.getElementById('toggle-available-only').checked;
+  const sort = document.getElementById('sort-select').value;
+
+  const filtered = listings.filter((p) => {
+    const rules = p.rules || {};
+    const features = p.features || {};
+
+    if (availableOnly && p.status !== 'Available') return false;
+    if (pin !== 'ALL' && p.pincode !== pin) return false;
+    if (bhk !== 'ALL' && p.bhk !== bhk) return false;
+    if (profile !== 'ALL' && !isProfileAllowedForProperty(profile, p)) return false;
+
+    if (keyword) {
+      const haystack = `${p.title} ${p.locality} ${p.pincode} ${p.description} ${p.furnishing}`.toLowerCase();
+      if (!haystack.includes(keyword)) return false;
+    }
+
+    if (activeCategory === 'PETS' && !rules.pets) return false;
+    if (activeCategory === 'RENOVATED' && !features.newlyRenovated) return false;
+    if (activeCategory === 'METRO' && !features.nearMetro) return false;
+    if (activeCategory === 'IMMEDIATE' && !String(p.availableFrom).toLowerCase().includes('immediate')) return false;
+    if (activeCategory === 'GATED' && !features.gatedSociety) return false;
+    if (activeCategory === 'BACHELORS' && !rules.bachelors) return false;
+    if (activeCategory === 'VEG' && !rules.vegOnly) return false;
+    return true;
+  });
+
+  if (sort === 'rent_asc') filtered.sort((a, b) => a.rent - b.rent);
+  if (sort === 'rent_desc') filtered.sort((a, b) => b.rent - a.rent);
+  if (sort === 'area_desc') filtered.sort((a, b) => b.areaSqft - a.areaSqft);
+  return filtered;
+}
+
+function attachPhotoFallbacks(scope) {
+  scope.querySelectorAll('img[data-photo]').forEach((img) => {
+    const media = img.closest('.property-media, .detail-photo');
+    img.addEventListener('error', () => media?.classList.add('is-broken'));
+  });
+}
+
+function fallbackMarkup() {
+  return `
+    <div class="photo-fallback-ui" aria-hidden="true">
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path d="M3 10.5L12 3l9 7.5"></path>
+        <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"></path>
+      </svg>
+      <span>No photo provided</span>
+    </div>
+  `;
+}
+
+function renderListings() {
+  const grid = document.getElementById('listings-grid');
+  const empty = document.getElementById('listings-empty');
+  const emptyTitle = document.getElementById('empty-title');
+  const emptyDesc = document.getElementById('empty-desc');
+  const resetBtn = document.getElementById('btn-reset-filters');
+  const countEl = document.getElementById('results-count');
+  if (!grid || !empty || !countEl) return;
+
+  updateLocalityPills();
+  const filtered = getFilteredListings();
+
+  if (listings.length === 0) {
+    countEl.textContent = '0 direct-owner homes listed yet';
+    grid.innerHTML = '';
+    empty.classList.remove('hidden');
+    emptyTitle.textContent = 'No flats listed yet';
+    emptyDesc.textContent = 'Only real homes posted directly by landlords appear here. Sign in as a landlord to publish the first ₹0 brokerage flat.';
+    resetBtn.classList.add('hidden');
+    return;
+  }
+
+  countEl.textContent = `Showing ${filtered.length} direct-owner ${filtered.length === 1 ? 'home' : 'homes'}`;
+
+  if (filtered.length === 0) {
+    grid.innerHTML = '';
+    empty.classList.remove('hidden');
+    emptyTitle.textContent = 'No flats match those exact filters';
+    emptyDesc.textContent = 'Try switching to "All Mumbai Pincodes", clearing your keyword, or removing a category filter.';
+    resetBtn.classList.remove('hidden');
+    return;
+  }
+
+  empty.classList.add('hidden');
+  grid.innerHTML = filtered
+    .map((p) => {
+      const safePhoto = sanitizePhotoUrl(p.photo);
+      const myReq = getTenantRequestForProperty(p.id);
+      const visStatus = myReq ? tenantVisibleStatus(myReq.status) : null;
+      const rules = p.rules || {};
+      const features = p.features || {};
+
+      let reqBadge = '';
+      if (visStatus === 'Accepted') reqBadge = `<span class="req-pill accepted">✓ Contact Unlocked</span>`;
+      else if (visStatus === 'Pending') reqBadge = `<span class="req-pill pending">⏳ Visit Requested</span>`;
+      else if (visStatus === 'Declined' || visStatus === 'Closed') {
+        reqBadge = `<span class="req-pill declined">Request ${escapeHtml(visStatus)}</span>`;
+      }
+
+      return `
+        <article class="property-card" role="button" tabindex="0" data-open-property="${escapeHtml(p.id)}">
+          <div class="property-media ${safePhoto ? '' : 'is-broken'}">
+            ${safePhoto ? `<img data-photo src="${escapeHtml(safePhoto)}" alt="${escapeHtml(p.title)}" loading="lazy" />` : ''}
+            ${fallbackMarkup()}
+            <div class="media-badges">
+              <span class="media-badge light">₹0 Brokerage</span>
+              ${p.verifiedOwner ? `<span class="media-badge verified">✓ Owner</span>` : `<span class="media-badge self">Self-Listed</span>`}
+            </div>
+            ${p.status === 'Occupied' ? `<div class="occupied-overlay"><span>Occupied</span></div>` : ''}
+            ${reqBadge ? `<div class="media-status-bottom">${reqBadge}</div>` : ''}
+          </div>
+          <div class="card-head">
+            <h3 class="card-locality">${escapeHtml(p.locality)}, ${escapeHtml(p.pincode)}</h3>
+            <span class="bhk-tag">${escapeHtml(p.bhk)}</span>
+          </div>
+          <p class="card-meta">${escapeHtml(p.title)} · ${escapeHtml(p.areaSqft)} sq.ft · ${escapeHtml(p.furnishing)}</p>
+          <div class="card-rules">
+            ${rules.family ? `<span class="rule-tag">Family</span>` : ''}
+            ${rules.bachelors ? `<span class="rule-tag blue">Bachelors OK</span>` : ''}
+            ${rules.pets ? `<span class="rule-tag amber">Pets OK</span>` : ''}
+            ${rules.vegOnly ? `<span class="rule-tag green">Pure Veg</span>` : ''}
+            ${features.nearMetro ? `<span class="rule-tag">Near Metro</span>` : ''}
+          </div>
+          <div class="card-price-row">
+            <div class="card-rent">${formatINR(p.rent)}<span>/mo</span></div>
+            <span class="card-deposit">Deposit ${formatINR(p.deposit)}</span>
+          </div>
+        </article>
+      `;
+    })
+    .join('');
+
+  attachPhotoFallbacks(grid);
+}
+
+function resetAllFilters() {
+  document.getElementById('search-pincode').value = 'ALL';
+  document.getElementById('search-bhk').value = 'ALL';
+  document.getElementById('search-profile').value = 'ALL';
+  document.getElementById('search-keyword').value = '';
+  document.getElementById('sort-select').value = 'featured';
+  document.getElementById('toggle-available-only').checked = false;
+  activeCategory = 'ALL';
+  renderCategoryChips();
+  renderListings();
+}
+
+// ==========================================================================
+// Property Detail Modal
+// ==========================================================================
+
+function openPropertyDetail(id) {
+  if (!currentUser) {
+    pendingPropertyId = id;
+    const tenantRadio = document.querySelector('input[name="login-role"][value="tenant"]');
+    if (tenantRadio) tenantRadio.checked = true;
+    openModal('modal-login');
+    showToast('Please sign in as a Tenant to view full property details.', 'info');
+    return;
+  }
+  if (currentUser.role === 'landlord') {
+    openRoleNotice('You are logged in as a Landlord. Please log out first and log in as a Tenant to view property details.');
+    return;
+  }
+
+  const p = listings.find((x) => x.id === id);
+  if (!p) return;
+
+  selectedPropertyId = id;
+  const myReq = getTenantRequestForProperty(p.id);
+  const visStatus = myReq ? tenantVisibleStatus(myReq.status) : null;
+  const unlocked = visStatus === 'Accepted' ? getUnlockedContact(p) : null;
+  const safePhoto = sanitizePhotoUrl(p.photo);
+  const rules = p.rules || {};
+  const features = p.features || {};
+
+  let actionArea = '';
+  if (visStatus === 'Accepted' && unlocked) {
+    actionArea = `
+      <div class="unlocked-box">
+        <div class="unlocked-title">✓ Landlord Accepted — Contact Unlocked</div>
+        <strong>${escapeHtml(p.ownerName)}</strong>
+        <div class="contact-link-row">
+          <a class="contact-link" href="mailto:${escapeHtml(unlocked.ownerEmail)}">${escapeHtml(unlocked.ownerEmail)}</a>
+          <button type="button" class="copy-mini" data-copy="${escapeHtml(unlocked.ownerEmail)}">Copy</button>
+        </div>
+        <div class="contact-link-row">
+          <a class="contact-link" href="tel:${escapeHtml(unlocked.ownerPhone.replace(/\s+/g, ''))}">${escapeHtml(unlocked.ownerPhone)}</a>
+          <button type="button" class="copy-mini" data-copy="${escapeHtml(unlocked.ownerPhone)}">Copy</button>
+        </div>
+      </div>
+    `;
+  } else if (visStatus === 'Pending') {
+    actionArea = `
+      <button type="button" disabled class="btn btn-block" style="background:var(--amber-bg); color:var(--amber-ink); border-color:var(--amber-border);">
+        ⏳ Visit Request Pending Review
+      </button>
+      <p class="helper-note">Once ${escapeHtml(p.ownerName)} accepts, contact details appear here &amp; in My Requests.</p>
+    `;
+  } else if (visStatus === 'Declined' || visStatus === 'Closed') {
+    actionArea = `
+      <div class="notice-box error" style="margin-bottom:10px;">
+        <span>This visit request is closed and cannot be resubmitted.</span>
+      </div>
+      <button type="button" disabled class="btn btn-outline btn-block">Request ${escapeHtml(visStatus)}</button>
+    `;
+  } else if (p.status === 'Occupied') {
+    actionArea = `
+      <button type="button" disabled class="btn btn-outline btn-block">Currently Occupied — Visits Closed</button>
+    `;
+  } else {
+    actionArea = `
+      <button type="button" class="btn btn-primary btn-block" data-visit-property="${escapeHtml(p.id)}">
+        Submit Visit Request
+      </button>
+      <p class="helper-note">Email-only login · Takes 30 seconds · Zero OTP</p>
+    `;
+  }
+
+  const content = document.getElementById('detail-content');
+  content.innerHTML = `
+    <div>
+      <div class="detail-badges">
+        <span class="rule-tag green">Brokerage = ₹0</span>
+        <span class="rule-tag">${escapeHtml(p.bhk)} · ${escapeHtml(p.areaSqft)} sq.ft</span>
+        <span class="rule-tag">${escapeHtml(p.furnishing)}</span>
+        ${features.nearMetro ? `<span class="rule-tag blue">Near Metro</span>` : ''}
+        ${features.newlyRenovated ? `<span class="rule-tag amber">Newly Renovated</span>` : ''}
+        ${p.status === 'Occupied' ? `<span class="status-badge declined">Occupied</span>` : ''}
+      </div>
+      <h2 class="detail-title">${escapeHtml(p.title)}</h2>
+      <p class="detail-sub">${escapeHtml(p.locality)}, Mumbai — ${escapeHtml(p.pincode)} · Available: <strong style="color:var(--ink);">${escapeHtml(p.availableFrom)}</strong></p>
+    </div>
+
+    <div class="detail-photo ${safePhoto ? '' : 'is-broken'}">
+      ${safePhoto ? `<img data-photo src="${escapeHtml(safePhoto)}" alt="${escapeHtml(p.title)}" />` : ''}
+      ${fallbackMarkup()}
+    </div>
+
+    <div class="detail-layout">
+      <div>
+        <h4 style="margin:0 0 8px; font-size:1rem; font-weight:800;">About this home</h4>
+        <p style="margin:0; font-size:0.875rem; color:var(--ink-secondary); line-height:1.65;">${escapeHtml(p.description)}</p>
+        <div class="detail-section">
+          <h4>Society Rules &amp; Preferences</h4>
+          <div class="rules-grid">
+            <div class="rule-box"><span>Families</span><strong class="${rules.family ? 'yes' : 'no'}">${rules.family ? 'Allowed' : 'No'}</strong></div>
+            <div class="rule-box"><span>Working Pros</span><strong class="${(rules.workingProfessionals ?? rules.bachelors) ? 'yes' : 'no'}">${(rules.workingProfessionals ?? rules.bachelors) ? 'Welcome' : 'No'}</strong></div>
+            <div class="rule-box"><span>Bachelors</span><strong class="${rules.bachelors ? 'yes' : 'no'}">${rules.bachelors ? 'Welcome' : 'Not Allowed'}</strong></div>
+            <div class="rule-box"><span>Pets</span><strong class="${rules.pets ? 'yes' : 'no'}">${rules.pets ? 'Allowed' : 'Not Allowed'}</strong></div>
+            <div class="rule-box"><span>Food</span><strong>${rules.vegOnly ? 'Pure Veg' : 'No Restriction'}</strong></div>
+            <div class="rule-box"><span>Gated Society</span><strong>${features.gatedSociety ? 'Yes' : 'Standalone'}</strong></div>
+          </div>
+        </div>
+        <div class="detail-section">
+          <div class="notice-box brand">
+            <span><strong>Direct Owner Privacy Shield:</strong> Owner phone and email stay hidden until your visit request is accepted.</span>
+          </div>
+        </div>
+      </div>
+
+      <aside class="price-card">
+        <div class="price-card-top">
+          <div class="price-big">${formatINR(p.rent)}<span>/month</span></div>
+          <span class="rule-tag green">₹0 Brokerage</span>
+        </div>
+        <div class="price-breakdown">
+          <div class="price-row"><span>Security Deposit</span><strong>${formatINR(p.deposit)}</strong></div>
+          <div class="price-row"><span>Monthly Maintenance</span><strong>${formatINR(p.maintenance)}</strong></div>
+          <div class="price-row"><span>Brokerage Fee</span><strong style="color:var(--brand-dark);">₹0 (Free)</strong></div>
+        </div>
+        ${actionArea}
+      </aside>
+    </div>
+  `;
+
+  attachPhotoFallbacks(content);
+  openModal('modal-detail');
+}
+
+// ==========================================================================
+// Visit Request Workflow (Enforces Society Profile Rules + Spam Blocking)
+// ==========================================================================
+
+function openVisitRequestModal(propId) {
+  if (!currentUser) {
+    closeModal('modal-detail');
+    pendingPropertyId = propId;
+    openModal('modal-login');
+    return;
+  }
+  if (currentUser.role === 'landlord') {
+    closeModal('modal-detail');
+    openRoleNotice('Log out of Landlord mode to request visits as a Tenant.');
+    return;
+  }
+
+  const p = listings.find((x) => x.id === propId);
+  if (!p) return;
+
+  if (p.status === 'Occupied') {
+    showToast('This property is occupied and not accepting visit requests.', 'error');
+    return;
+  }
+  if (getTenantRequestForProperty(p.id)) {
+    showToast('You already have a request on record for this property.', 'info');
+    return;
+  }
+
+  // Disable disallowed occupant profiles based on property rules
+  const profileSelect = document.getElementById('vr-profile');
+  const options = ['Family', 'Working Professionals', 'Bachelors', 'Students'];
+  let firstAllowed = null;
+  profileSelect.innerHTML = options
+    .map((opt) => {
+      const allowed = isProfileAllowedForProperty(opt, p);
+      if (allowed && !firstAllowed) firstAllowed = opt;
+      return `<option value="${opt}" ${allowed ? '' : 'disabled'}>${opt}${allowed ? '' : ' (Not allowed)'}</option>`;
+    })
+    .join('');
+
+  if (!firstAllowed) {
+    showToast('No occupant profiles are currently enabled for this listing.', 'error');
+    return;
+  }
+  profileSelect.value = firstAllowed;
+
+  selectedPropertyId = propId;
+  document.getElementById('visit-property-subtitle').textContent = `${p.title} · ${p.locality}`;
+  document.getElementById('vr-budget-label').textContent =
+    `I confirm my budget matches ${formatINR(p.rent)}/month rent + ${formatINR(p.deposit)} security deposit.`;
+  document.getElementById('vr-note').value = '';
+  document.getElementById('vr-budget-check').checked = false;
+  document.getElementById('vr-error').classList.add('hidden');
+
+  closeModal('modal-detail');
+  openModal('modal-visit');
+}
+
+async function handleSubmitVisitRequest(e) {
+  e.preventDefault();
+  const errBox = document.getElementById('vr-error');
+  const submitBtn = document.getElementById('vr-submit-btn');
+  const p = listings.find((x) => x.id === selectedPropertyId);
+  if (!p || !currentUser || currentUser.role !== 'tenant') return;
+
+  if (p.status === 'Occupied') {
+    errBox.textContent = 'This flat is occupied and no longer accepting visits.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (getTenantRequestForProperty(p.id)) {
+    errBox.textContent = 'You already have a request on record for this property.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+
+  const profile = document.getElementById('vr-profile').value;
+  if (!isProfileAllowedForProperty(profile, p)) {
+    errBox.textContent = `This property does not accept ${profile} profiles.`;
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (!document.getElementById('vr-budget-check').checked) {
+    errBox.textContent = 'Please confirm that your budget matches the listed rent and deposit.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  const note = document.getElementById('vr-note').value.trim();
+  if (note.length < 15) {
+    errBox.textContent = 'Please write at least 15 non-space characters in your intro note.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+
+  const timeline = document.getElementById('vr-timeline').value;
+  const slot = document.getElementById('vr-slot').value;
+  submitBtn.disabled = true;
+  errBox.classList.add('hidden');
+
+  try {
+    if (supa) {
+      const { error } = await supa.from('visit_requests').insert({
+        property_id: p.id,
+        owner_id: p.ownerId,
+        tenant_id: currentUser.id,
+        tenant_name: currentUser.name,
+        tenant_email: currentUser.email,
+        timeline,
+        occupant_profile: profile,
+        visit_slot: slot,
+        budget_confirmed: true,
+        intro_note: note,
+      });
+      if (error) {
+        errBox.textContent = error.message;
+        errBox.classList.remove('hidden');
+        return;
+      }
+      await hydrateFromSupabase();
+    } else {
+      const newReq = {
+        id: 'req-' + Date.now(),
+        propertyId: p.id,
+        propertyTitle: p.title,
+        propertyLocality: `${p.locality} (${p.pincode})`,
+        ownerId: p.ownerId,
+        ownerEmail: p.ownerEmail,
+        tenantId: currentUser.id,
+        tenantName: currentUser.name,
+        tenantEmail: currentUser.email,
+        timeline,
+        profile,
+        slot,
+        budgetConfirmed: true,
+        note,
+        status: 'Pending',
+        createdAt: 'Just now',
+      };
+      requests.unshift(newReq);
+      saveLocal(KEYS.REQUESTS, requests);
+
+      emailLogs.unshift({
+        id: 'em-' + Date.now(),
+        to: p.ownerEmail,
+        subject: `New Visit Request: ${p.title}`,
+        body: `${currentUser.name} (${profile}) requested a visit for ${slot}.`,
+        time: 'Just now',
+      });
+      saveLocal(KEYS.EMAILS, emailLogs);
+    }
+
+    closeModal('modal-visit');
+    renderListings();
+    updateBadges();
+    showToast(`Visit Request sent to ${p.ownerName}.`, 'success');
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+// ==========================================================================
+// Tenant My Requests Drawer (Masks 'Spam' as 'Closed')
+// ==========================================================================
+
+function openMyRequestsDrawer() {
+  if (currentUser && currentUser.role === 'landlord') {
+    openRoleNotice('Log out of Landlord mode to view tenant visit requests.');
+    return;
+  }
+
+  const listEl = document.getElementById('tenant-requests-list');
+  const myReqs = getMyTenantRequests();
+
+  if (!currentUser) {
+    listEl.innerHTML = `
+      <div style="text-align:center; padding:48px 16px;">
+        <p style="margin:0 0 16px; font-size:0.875rem; color:var(--ink-muted);">Sign in with your Email ID to track your visit requests.</p>
+        <button type="button" id="btn-drawer-login" class="btn btn-primary">Email Sign In</button>
+      </div>
+    `;
+    document.getElementById('btn-drawer-login')?.addEventListener('click', () => {
+      closeDrawerRequests();
+      openModal('modal-login');
+    });
+  } else if (myReqs.length === 0) {
+    listEl.innerHTML = `<div style="text-align:center; padding:48px 16px; font-size:0.875rem; color:var(--ink-muted);">You haven't submitted any visit requests yet.</div>`;
+  } else {
+    listEl.innerHTML = myReqs
+      .map((r) => {
+        const prop = listings.find((x) => x.id === r.propertyId);
+        const displayStatus = tenantVisibleStatus(r.status);
+        const badgeClass = displayStatus === 'Accepted' ? 'accepted' : displayStatus === 'Pending' ? 'pending' : 'declined';
+        const unlocked = displayStatus === 'Accepted' ? getUnlockedContact(prop) : null;
+        return `
+          <div class="tenant-req-card">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+              <div>
+                <h4 style="margin:0; font-size:0.9375rem; font-weight:700;">${escapeHtml(r.propertyTitle)}</h4>
+                <p style="margin:2px 0 0; font-size:0.75rem; color:var(--ink-muted);">${escapeHtml(r.propertyLocality)} · ${escapeHtml(r.createdAt)}</p>
+              </div>
+              <span class="status-badge ${badgeClass}">${escapeHtml(displayStatus)}</span>
+            </div>
+            <p style="margin:10px 0 0; font-size:0.8125rem; color:var(--ink-secondary); font-style:italic;">"${escapeHtml(r.note)}"</p>
+            ${
+              unlocked && prop
+                ? `
+                  <div class="unlocked-box" style="margin-top:12px;">
+                    <div class="unlocked-title">Owner Contact Unlocked</div>
+                    <strong>${escapeHtml(prop.ownerName)}</strong>
+                    <div class="contact-link-row">
+                      <a class="contact-link" href="mailto:${escapeHtml(unlocked.ownerEmail)}">${escapeHtml(unlocked.ownerEmail)}</a>
+                      <button type="button" class="copy-mini" data-copy="${escapeHtml(unlocked.ownerEmail)}">Copy</button>
+                    </div>
+                    <div class="contact-link-row">
+                      <a class="contact-link" href="tel:${escapeHtml(unlocked.ownerPhone.replace(/\s+/g, ''))}">${escapeHtml(unlocked.ownerPhone)}</a>
+                      <button type="button" class="copy-mini" data-copy="${escapeHtml(unlocked.ownerPhone)}">Copy</button>
+                    </div>
+                  </div>
+                `
+                : ''
+            }
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  document.getElementById('drawer-requests').classList.remove('hidden');
+  syncBodyScroll();
+}
+
+// ==========================================================================
+// Landlord Dashboard
+// ==========================================================================
+
+function syncLandlordFormEmail() {
+  const emailInput = document.getElementById('lp-email');
+  if (emailInput && currentUser && currentUser.role === 'landlord') {
+    emailInput.value = currentUser.email;
+  }
+}
+
+function renderLandlordInbox() {
+  const container = document.getElementById('landlord-inbox-list');
+  if (!container) return;
+
+  const allMine = getMyLandlordRequests();
+  const visible = activeInboxFilter === 'ALL' ? allMine : allMine.filter((r) => r.status === activeInboxFilter);
+
+  if (visible.length === 0) {
+    container.innerHTML = `
+      <div class="empty-state" style="padding:40px 20px;">
+        <h3 style="font-size:1rem;">No ${activeInboxFilter === 'ALL' ? '' : activeInboxFilter.toLowerCase() + ' '}visit requests yet</h3>
+        <p style="margin-bottom:0;">When a tenant submits a visit request on one of your listings, it appears here.</p>
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = visible
+    .map((r) => {
+      const statusClass = r.status.toLowerCase();
+      return `
+        <div class="request-card">
+          <div class="request-main">
+            <div class="request-top">
+              <span class="request-name">${escapeHtml(r.tenantName)}</span>
+              <span class="request-email">(${escapeHtml(r.tenantEmail)})</span>
+              <span class="status-badge ${statusClass}">${escapeHtml(r.status)}</span>
+            </div>
+            <div class="request-prop">For: ${escapeHtml(r.propertyTitle)} — ${escapeHtml(r.propertyLocality)}</div>
+            <div class="request-meta-tags">
+              <span class="meta-tag">🗓 ${escapeHtml(r.timeline)}</span>
+              <span class="meta-tag">👤 ${escapeHtml(r.profile)}</span>
+              <span class="meta-tag blue">⏰ ${escapeHtml(r.slot)}</span>
+              <span class="meta-tag green">✓ Budget Confirmed</span>
+            </div>
+            <p class="request-note">"${escapeHtml(r.note)}"</p>
+          </div>
+          <div class="request-actions">
+            ${
+              r.status === 'Pending'
+                ? `
+                  <button type="button" class="btn btn-primary btn-sm" data-req-action="Accepted" data-req-id="${escapeHtml(r.id)}">Accept &amp; Share Contact</button>
+                  <button type="button" class="btn btn-outline btn-sm" data-req-action="Declined" data-req-id="${escapeHtml(r.id)}">Decline</button>
+                  <button type="button" class="btn btn-danger-ghost" data-req-action="Spam" data-req-id="${escapeHtml(r.id)}">Report Spam / Broker</button>
+                `
+                : `<div class="status-done-box">${r.status === 'Accepted' ? '✓ Contact shared with tenant' : 'Request declined'}</div>`
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+async function updateRequestStatus(reqId, newStatus) {
+  if (!currentUser || currentUser.role !== 'landlord') return;
+  const myReqs = getMyLandlordRequests();
+  const req = myReqs.find((r) => r.id === reqId);
+  if (!req) {
+    showToast('You can only manage requests for your own properties.', 'error');
+    return;
+  }
+
+  if (supa) {
+    const { error } = await supa
+      .from('visit_requests')
+      .update({ status: newStatus })
+      .eq('id', reqId);
+    if (error) {
+      showToast('Failed to update request: ' + error.message, 'error');
+      return;
+    }
+    if (newStatus === 'Accepted') {
+      const contact = contactsByProperty[req.propertyId];
+      await supa.from('notifications').insert({
+        recipient_id: req.tenantId,
+        recipient_email: req.tenantEmail,
+        subject: `Visit Request Accepted: ${req.propertyTitle}`,
+        body: `Your visit request was accepted. Contact unlocked: ${contact ? contact.ownerEmail + ' / ' + contact.ownerPhone : 'Open Owner2Tenant to view.'}`,
+      });
+    }
+    await hydrateFromSupabase();
+  } else {
+    const idx = requests.findIndex((r) => r.id === reqId);
+    if (idx === -1) return;
+    requests[idx].status = newStatus;
+    saveLocal(KEYS.REQUESTS, requests);
+
+    if (newStatus === 'Accepted') {
+      const prop = listings.find((p) => p.id === req.propertyId);
+      const contact = getUnlockedContact(prop);
+      emailLogs.unshift({
+        id: 'em-' + Date.now(),
+        to: req.tenantEmail,
+        subject: `Visit Request Accepted: ${req.propertyTitle}`,
+        body: `Your visit request was accepted. Contact unlocked: ${contact ? contact.ownerEmail + ' / ' + contact.ownerPhone : 'See app'}.`,
+        time: 'Just now',
+      });
+      saveLocal(KEYS.EMAILS, emailLogs);
+    }
+  }
+
+  showToast(
+    newStatus === 'Accepted'
+      ? `Accepted! Contact unlocked for ${req.tenantEmail}.`
+      : newStatus === 'Spam'
+      ? 'Reported as spam/broker and closed from re-applying.'
+      : 'Request declined.',
+    newStatus === 'Accepted' ? 'success' : 'info'
+  );
+  renderLandlordInbox();
+  renderLandlordListings();
+  renderEmailLogs();
+  updateBadges();
+}
+
+function handlePhotoFileChange(e) {
+  const file = e.target.files?.[0];
+  const statusEl = document.getElementById('lp-photo-status');
+  uploadedPhotoFile = null;
+  uploadedPhotoDataUrl = '';
+  if (!file) {
+    statusEl.textContent = 'Max 2 MB (JPG, PNG, or WebP). Uploaded to Supabase Storage when connected.';
+    return;
+  }
+  if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+    e.target.value = '';
+    statusEl.textContent = 'Unsupported file type. Choose JPG, PNG, or WebP.';
+    return;
+  }
+  if (file.size > MAX_PHOTO_BYTES) {
+    e.target.value = '';
+    statusEl.textContent = 'File is larger than 2 MB. Please compress it first.';
+    return;
+  }
+  uploadedPhotoFile = file;
+  const reader = new FileReader();
+  reader.onload = () => {
+    uploadedPhotoDataUrl = typeof reader.result === 'string' ? reader.result : '';
+    statusEl.textContent = `Selected photo: ${file.name} (${Math.round(file.size / 1024)} KB)`;
+  };
+  reader.readAsDataURL(file);
+}
+
+async function handlePublishProperty(e) {
+  e.preventDefault();
+  const errBox = document.getElementById('lp-error');
+  const submitBtn = document.getElementById('lp-submit-btn');
+  errBox.classList.add('hidden');
+
+  if (!currentUser || currentUser.role !== 'landlord') {
+    switchMode('landlord');
+    return;
+  }
+
+  const title = document.getElementById('lp-title').value.trim();
+  const locality = document.getElementById('lp-locality').value.trim();
+  const pincode = document.getElementById('lp-pincode').value.trim();
+  const areaSqft = Number(document.getElementById('lp-area').value);
+  const rent = Number(document.getElementById('lp-rent').value);
+  const deposit = Number(document.getElementById('lp-deposit').value);
+  const maintenance = Number(document.getElementById('lp-maintenance').value) || 0;
+  const availableFrom = document.getElementById('lp-available').value.trim() || 'Immediate';
+  const rawPhotoUrl = document.getElementById('lp-photo').value.trim();
+  const ownerPhone = document.getElementById('lp-phone').value.trim();
+  const description = document.getElementById('lp-desc').value.trim();
+
+  if (title.length < 5) {
+    errBox.textContent = 'Enter a property title (at least 5 characters).';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (!/^[0-9]{6}$/.test(pincode)) {
+    errBox.textContent = 'Enter a valid 6-digit Mumbai pincode (e.g., 400064).';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (rawPhotoUrl && !sanitizePhotoUrl(rawPhotoUrl)) {
+    errBox.textContent = 'Photo URL must start with https:// or http://.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (!Number.isFinite(areaSqft) || areaSqft < 200) {
+    errBox.textContent = 'Carpet area must be at least 200 sq. ft.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (!Number.isFinite(rent) || rent < 5000) {
+    errBox.textContent = 'Monthly rent must be at least ₹5,000.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (ownerPhone.replace(/\D/g, '').length < 10) {
+    errBox.textContent = 'Enter a valid private phone number (10+ digits).';
+    errBox.classList.remove('hidden');
+    return;
+  }
+  if (description.length < 15) {
+    errBox.textContent = 'Enter a description of at least 15 characters.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+
+  submitBtn.disabled = true;
+  try {
+    let finalPhoto = sanitizePhotoUrl(rawPhotoUrl) || uploadedPhotoDataUrl || '';
+
+    if (supa) {
+      if (uploadedPhotoFile) {
+        const ext = uploadedPhotoFile.name.split('.').pop()?.toLowerCase() || 'jpg';
+        const filePath = `${currentUser.id}/${Date.now()}.${ext}`;
+        const { error: uploadErr } = await supa.storage
+          .from('property-photos')
+          .upload(filePath, uploadedPhotoFile, { contentType: uploadedPhotoFile.type });
+        if (uploadErr) {
+          errBox.textContent = 'Photo upload failed: ' + uploadErr.message;
+          errBox.classList.remove('hidden');
+          return;
+        }
+        const { data: pubData } = supa.storage.from('property-photos').getPublicUrl(filePath);
+        finalPhoto = pubData?.publicUrl || '';
+      }
+
+      const { data: insertedProp, error: insertErr } = await supa
+        .from('properties')
+        .insert({
+          owner_id: currentUser.id,
+          owner_name: currentUser.name,
+          title,
+          locality,
+          pincode,
+          bhk: document.getElementById('lp-bhk').value,
+          area_sqft: areaSqft,
+          furnishing: document.getElementById('lp-furnishing').value,
+          rent,
+          deposit: Math.max(0, deposit),
+          maintenance: Math.max(0, maintenance),
+          available_from: availableFrom,
+          photo_url: finalPhoto,
+          description,
+          rule_family: document.getElementById('rule-family').checked,
+          rule_working_professionals: document.getElementById('rule-working').checked,
+          rule_bachelors: document.getElementById('rule-bachelors').checked,
+          rule_pets: document.getElementById('rule-pets').checked,
+          rule_veg_only: document.getElementById('rule-veg').checked,
+          feat_near_metro: document.getElementById('feat-metro').checked,
+          feat_newly_renovated: document.getElementById('feat-renovated').checked,
+          feat_gated_society: document.getElementById('feat-gated').checked,
+        })
+        .select('id')
+        .single();
+
+      if (insertErr || !insertedProp) {
+        errBox.textContent = insertErr?.message || 'Could not publish property.';
+        errBox.classList.remove('hidden');
+        return;
+      }
+
+      const { error: contactErr } = await supa.from('property_contacts').insert({
+        property_id: insertedProp.id,
+        owner_id: currentUser.id,
+        owner_email: currentUser.email,
+        owner_phone: ownerPhone,
+      });
+
+      if (contactErr) {
+        errBox.textContent = 'Listing saved, but private contact failed: ' + contactErr.message;
+        errBox.classList.remove('hidden');
+        return;
+      }
+
+      await hydrateFromSupabase();
+    } else {
+      const id = 'prop-' + Date.now();
+      const newProp = {
+        id,
+        ownerId: currentUser.id,
+        title,
+        locality,
+        pincode,
+        bhk: document.getElementById('lp-bhk').value,
+        areaSqft,
+        furnishing: document.getElementById('lp-furnishing').value,
+        rent,
+        deposit: Math.max(0, deposit),
+        maintenance: Math.max(0, maintenance),
+        availableFrom,
+        photo: finalPhoto,
+        rules: {
+          family: document.getElementById('rule-family').checked,
+          workingProfessionals: document.getElementById('rule-working').checked,
+          bachelors: document.getElementById('rule-bachelors').checked,
+          pets: document.getElementById('rule-pets').checked,
+          vegOnly: document.getElementById('rule-veg').checked,
+        },
+        features: {
+          nearMetro: document.getElementById('feat-metro').checked,
+          newlyRenovated: document.getElementById('feat-renovated').checked,
+          gatedSociety: document.getElementById('feat-gated').checked,
+        },
+        description,
+        ownerName: currentUser.name,
+        ownerEmail: currentUser.email,
+        status: 'Available',
+        verifiedOwner: false,
+      };
+      listings.unshift(newProp);
+      contactsByProperty[id] = { ownerEmail: currentUser.email, ownerPhone };
+      saveLocal(KEYS.LISTINGS, listings);
+      saveLocal(KEYS.CONTACTS, contactsByProperty);
+    }
+
+    uploadedPhotoFile = null;
+    uploadedPhotoDataUrl = '';
+    document.getElementById('list-property-form').reset();
+    document.getElementById('lp-photo-status').textContent = 'Max 2 MB (JPG, PNG, or WebP). Uploaded to Supabase Storage when connected.';
+    syncLandlordFormEmail();
+    updateBadges();
+    renderLandlordListings();
+    showToast(`"${title}" is now live (Self-Listed, ₹0 brokerage).`, 'success');
+    switchLandlordSubtab('listings');
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+function renderLandlordListings() {
+  const grid = document.getElementById('landlord-listings-grid');
+  if (!grid) return;
+
+  const myListings = getMyOwnedListings();
+  if (myListings.length === 0) {
+    grid.innerHTML = `
+      <div class="empty-state" style="grid-column: 1 / -1; padding:44px 20px;">
+        <h3 style="font-size:1rem;">You haven't published any listings yet</h3>
+        <p>Click "List Your House" to publish your first ₹0 brokerage flat.</p>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-empty-add-listing">+ List Your House</button>
+      </div>
+    `;
+    document.getElementById('btn-empty-add-listing')?.addEventListener('click', () => switchLandlordSubtab('list'));
+    return;
+  }
+
+  grid.innerHTML = myListings
+    .map((p) => {
+      const safePhoto = sanitizePhotoUrl(p.photo);
+      const pendingForFlat = requests.filter((r) => r.propertyId === p.id && r.status === 'Pending').length;
+      return `
+        <div class="manage-card">
+          <div class="manage-media property-media ${safePhoto ? '' : 'is-broken'}" style="border:0; border-radius:0; margin:0;">
+            ${safePhoto ? `<img data-photo src="${escapeHtml(safePhoto)}" alt="${escapeHtml(p.title)}" />` : ''}
+            ${fallbackMarkup()}
+            <div class="media-badges">
+              <span class="media-badge ${p.status === 'Available' ? 'verified' : 'self'}">${escapeHtml(p.status)}</span>
+              ${pendingForFlat > 0 ? `<span class="media-badge light">${pendingForFlat} Pending</span>` : ''}
+            </div>
+          </div>
+          <div class="manage-body">
+            <div>
+              <h4 class="manage-title">${escapeHtml(p.title)}</h4>
+              <p class="manage-sub">${escapeHtml(p.locality)} (${escapeHtml(p.pincode)}) · ${escapeHtml(p.bhk)} · ${p.verifiedOwner ? 'Verified' : 'Self-Listed'}</p>
+              <div class="manage-rent">${formatINR(p.rent)}/mo</div>
+            </div>
+            <div class="manage-actions">
+              <button type="button" class="btn btn-outline btn-sm flex-1" data-toggle-prop="${escapeHtml(p.id)}">
+                Mark ${p.status === 'Available' ? 'Occupied' : 'Available'}
+              </button>
+              <button type="button" class="btn btn-danger-ghost" data-delete-prop="${escapeHtml(p.id)}">Delete</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  attachPhotoFallbacks(grid);
+}
+
+async function toggleListingStatus(id) {
+  const prop = getMyOwnedListings().find((p) => p.id === id);
+  if (!prop) {
+    showToast('You can only update your own listings.', 'error');
+    return;
+  }
+  const nextStatus = prop.status === 'Available' ? 'Occupied' : 'Available';
+  if (supa) {
+    const { error } = await supa.from('properties').update({ status: nextStatus }).eq('id', id);
+    if (error) {
+      showToast('Update failed: ' + error.message, 'error');
+      return;
+    }
+    await hydrateFromSupabase();
+  } else {
+    prop.status = nextStatus;
+    saveLocal(KEYS.LISTINGS, listings);
+  }
+  renderLandlordListings();
+  showToast(`Listing marked as ${nextStatus}.`, 'info');
+}
+
+function deleteListing(id) {
+  const prop = getMyOwnedListings().find((p) => p.id === id);
+  if (!prop) {
+    showToast('You can only delete your own listings.', 'error');
+    return;
+  }
+  openConfirmModal(
+    'Delete Listing',
+    `Remove "${prop.title}"? This will also close pending visit requests for it.`,
+    'Delete Listing',
+    async () => {
+      if (supa) {
+        const { error } = await supa.from('properties').delete().eq('id', id);
+        if (error) {
+          showToast('Delete failed: ' + error.message, 'error');
+          return;
+        }
+        await hydrateFromSupabase();
+      } else {
+        listings = listings.filter((p) => p.id !== id);
+        requests = requests.filter((r) => r.propertyId !== id);
+        delete contactsByProperty[id];
+        saveLocal(KEYS.LISTINGS, listings);
+        saveLocal(KEYS.REQUESTS, requests);
+        saveLocal(KEYS.CONTACTS, contactsByProperty);
+      }
+      renderLandlordListings();
+      renderLandlordInbox();
+      updateBadges();
+      showToast('Listing removed.', 'info');
+    }
+  );
+}
+
+// ==========================================================================
+// Scoped Email Log
+// ==========================================================================
+
+function renderEmailLogs() {
+  const inlineEl = document.getElementById('email-log-list');
+  const modalEl = document.getElementById('modal-email-log-list');
+
+  let html = '';
+  if (!currentUser) {
+    html = `
+      <div style="text-align:center; padding:36px 16px;">
+        <p style="margin:0 0 14px; font-size:0.875rem; color:var(--ink-muted);">Email notifications are private. Sign in to view notifications sent to your account.</p>
+        <button type="button" id="btn-email-modal-login" class="btn btn-primary btn-sm">Sign In</button>
+      </div>
+    `;
+  } else {
+    const mine = getMyEmailLogs();
+    html = mine.length === 0
+      ? `<div style="text-align:center; padding:36px 16px; font-size:0.875rem; color:var(--ink-muted);">No notifications for <strong>${escapeHtml(currentUser.email)}</strong> yet.</div>`
+      : mine.map((em) => `
+          <div class="email-card">
+            <div class="email-avatar" aria-hidden="true">@</div>
+            <div class="email-content">
+              <div class="email-meta">
+                <span class="email-to">To: ${escapeHtml(em.to)}</span>
+                <span class="email-time">${escapeHtml(em.time)}</span>
+              </div>
+              <div class="email-subject">${escapeHtml(em.subject)}</div>
+              <p class="email-body">${escapeHtml(em.body)}</p>
+            </div>
+          </div>
+        `).join('');
+  }
+
+  if (inlineEl) inlineEl.innerHTML = html;
+  if (modalEl) modalEl.innerHTML = html;
+  document.getElementById('btn-email-modal-login')?.addEventListener('click', () => {
+    closeModal('modal-email-log');
+    openModal('modal-login');
+  });
+}
+
+function clearLocalBrowserData() {
+  if (supa) return;
+  openConfirmModal(
+    'Clear Local Data',
+    'Remove all locally saved accounts, listings, requests, and notifications from this browser?',
+    'Clear Data',
+    () => {
+      Object.values(KEYS).forEach((k) => localStorage.removeItem(k));
+      listings = [];
+      contactsByProperty = {};
+      requests = [];
+      emailLogs = [];
+      accounts = [];
+      currentUser = null;
+      renderAuthNav();
+      resetAllFilters();
+      switchMode('tenant');
+      showToast('Local browser data cleared.', 'info');
+    }
+  );
+}
+
+// ==========================================================================
+// Event Binding & Boot
+// ==========================================================================
+
+function bindEvents() {
+  document.getElementById('brand-home-btn')?.addEventListener('click', () => switchMode('tenant'));
+  document.getElementById('nav-tab-tenant')?.addEventListener('click', () => switchMode('tenant'));
+  document.getElementById('nav-tab-landlord')?.addEventListener('click', () => switchMode('landlord'));
+  document.getElementById('btn-empty-landlord')?.addEventListener('click', () => switchMode('landlord'));
+  document.getElementById('btn-open-email-log')?.addEventListener('click', () => {
+    renderEmailLogs();
+    openModal('modal-email-log');
+  });
+  document.getElementById('btn-mobile-emails')?.addEventListener('click', () => {
+    renderEmailLogs();
+    openModal('modal-email-log');
+  });
+  document.getElementById('btn-my-requests')?.addEventListener('click', openMyRequestsDrawer);
+  document.getElementById('btn-mobile-requests')?.addEventListener('click', openMyRequestsDrawer);
+  document.getElementById('btn-close-drawer')?.addEventListener('click', closeDrawerRequests);
+
+  document.getElementById('tenant-search-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    renderListings();
+  });
+  ['search-pincode', 'search-bhk', 'search-profile', 'sort-select', 'toggle-available-only'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', renderListings);
+  });
+  document.getElementById('search-keyword')?.addEventListener('input', renderListings);
+  document.getElementById('btn-reset-filters')?.addEventListener('click', resetAllFilters);
+
+  document.getElementById('popular-localities')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-pincode]');
+    if (!btn) return;
+    document.getElementById('search-pincode').value = btn.dataset.pincode;
+    renderListings();
+  });
+  document.getElementById('category-chips')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-category]');
+    if (!btn) return;
+    activeCategory = btn.dataset.category;
+    renderCategoryChips();
+    renderListings();
+  });
+
+  document.getElementById('listings-grid')?.addEventListener('click', (e) => {
+    const card = e.target.closest('[data-open-property]');
+    if (card) openPropertyDetail(card.dataset.openProperty);
+  });
+  document.getElementById('listings-grid')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const card = e.target.closest('[data-open-property]');
+    if (!card) return;
+    e.preventDefault();
+    openPropertyDetail(card.dataset.openProperty);
+  });
+
+  const handleCopyClick = (e) => {
+    const copyBtn = e.target.closest('[data-copy]');
+    if (!copyBtn) return;
+    navigator.clipboard?.writeText(copyBtn.dataset.copy).then(
+      () => showToast('Copied to clipboard.', 'success'),
+      () => showToast('Copy not supported here.', 'info')
+    );
+  };
+  document.getElementById('detail-content')?.addEventListener('click', (e) => {
+    const visitBtn = e.target.closest('[data-visit-property]');
+    if (visitBtn) {
+      openVisitRequestModal(visitBtn.dataset.visitProperty);
+      return;
+    }
+    handleCopyClick(e);
+  });
+  document.getElementById('tenant-requests-list')?.addEventListener('click', handleCopyClick);
+
+  document.getElementById('auth-tab-signin')?.addEventListener('click', () => switchAuthTab('signin'));
+  document.getElementById('auth-tab-signup')?.addEventListener('click', () => switchAuthTab('signup'));
+  document.getElementById('btn-toggle-pw')?.addEventListener('click', togglePasswordVisibility);
+  document.getElementById('auth-form')?.addEventListener('submit', handleAuthSubmit);
+
+  document.getElementById('btn-role-switch-logout')?.addEventListener('click', async () => {
+    closeModal('modal-role-notice');
+    await handleLogout();
+    openModal('modal-login');
+  });
+  document.getElementById('btn-confirm-proceed')?.addEventListener('click', () => {
+    const fn = confirmCallback;
+    confirmCallback = null;
+    closeModal('modal-confirm');
+    if (typeof fn === 'function') fn();
+  });
+
+  document.getElementById('visit-request-form')?.addEventListener('submit', handleSubmitVisitRequest);
+  document.getElementById('lp-photo-file')?.addEventListener('change', handlePhotoFileChange);
+  document.getElementById('list-property-form')?.addEventListener('submit', handlePublishProperty);
+  document.getElementById('lp-pincode')?.addEventListener('input', (e) => {
+    e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6);
+  });
+
+  document.getElementById('btn-landlord-new-listing')?.addEventListener('click', () => switchLandlordSubtab('list'));
+  document.getElementById('btn-add-another')?.addEventListener('click', () => switchLandlordSubtab('list'));
+  document.querySelectorAll('[data-subtab]').forEach((btn) => {
+    btn.addEventListener('click', () => switchLandlordSubtab(btn.dataset.subtab));
+  });
+  document.getElementById('inbox-status-filters')?.addEventListener('click', (e) => {
+    const pill = e.target.closest('[data-status]');
+    if (!pill) return;
+    activeInboxFilter = pill.dataset.status;
+    document.querySelectorAll('#inbox-status-filters .filter-pill').forEach((el) => {
+      el.classList.toggle('is-active', el === pill);
+    });
+    renderLandlordInbox();
+  });
+  document.getElementById('landlord-inbox-list')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-req-action]');
+    if (btn) updateRequestStatus(btn.dataset.reqId, btn.dataset.reqAction);
+  });
+  document.getElementById('landlord-listings-grid')?.addEventListener('click', (e) => {
+    const toggleBtn = e.target.closest('[data-toggle-prop]');
+    if (toggleBtn) {
+      toggleListingStatus(toggleBtn.dataset.toggleProp);
+      return;
+    }
+    const delBtn = e.target.closest('[data-delete-prop]');
+    if (delBtn) deleteListing(delBtn.dataset.deleteProp);
+  });
+
+  document.querySelectorAll('[data-footer-pincode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (currentUser?.role === 'landlord') {
+        openRoleNotice('Log out of Landlord mode to browse Tenant listings.');
+        return;
+      }
+      document.getElementById('search-pincode').value = btn.dataset.footerPincode;
+      switchMode('tenant');
+      renderListings();
+    });
+  });
+  document.getElementById('footer-tenant-btn')?.addEventListener('click', () => switchMode('tenant'));
+  document.getElementById('footer-landlord-btn')?.addEventListener('click', () => switchMode('landlord'));
+  document.getElementById('footer-reset-demo-btn')?.addEventListener('click', clearLocalBrowserData);
+
+  document.querySelectorAll('[data-close-modal]').forEach((btn) => {
+    btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
+  });
+  document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) closeModal(backdrop.id);
+    });
+  });
+  document.getElementById('drawer-requests')?.addEventListener('click', (e) => {
+    if (e.target.id === 'drawer-requests') closeDrawerRequests();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach((el) => closeModal(el.id));
+    if (!document.getElementById('drawer-requests')?.classList.contains('hidden')) closeDrawerRequests();
+  });
+}
+
+window.addEventListener('DOMContentLoaded', async () => {
+  bindEvents();
+  updateBackendStatusBanner();
+  renderCategoryChips();
+  await hydrateFromSupabase();
+  renderAuthNav();
+
+  // FIX: Restore Landlord dashboard on refresh if signed in as a landlord
+  if (currentUser?.role === 'landlord') {
+    switchMode('landlord');
+  } else {
+    renderListings();
+    updateBadges();
+  }
+});

@@ -1,0 +1,324 @@
+-- ============================================================================
+-- Owner2Tenant — Production Supabase Schema (PostgreSQL + Row Level Security)
+-- Safe to re-run (idempotent). Run inside Supabase Dashboard -> SQL Editor.
+-- ============================================================================
+
+-- 1. User Profiles (one locked role per account: 'tenant' or 'landlord')
+create table if not exists public.profiles (
+  id uuid primary key references auth.users (id) on delete cascade,
+  full_name text not null check (char_length(trim(full_name)) >= 2),
+  email text not null unique,
+  role text not null check (role in ('tenant', 'landlord')),
+  created_at timestamptz not null default now()
+);
+
+alter table public.profiles enable row level security;
+
+drop policy if exists "Users can read own profile" on public.profiles;
+create policy "Users can read own profile"
+  on public.profiles for select
+  using (auth.uid() = id);
+
+drop policy if exists "Users can insert own profile once" on public.profiles;
+create policy "Users can insert own profile once"
+  on public.profiles for insert
+  with check (auth.uid() = id);
+
+-- Prevent users from changing their own role after signup
+create or replace function public.prevent_role_change()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.role <> old.role then
+    raise exception 'Account role cannot be changed after registration.';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_prevent_role_change on public.profiles;
+create trigger trg_prevent_role_change
+  before update on public.profiles
+  for each row execute function public.prevent_role_change();
+
+-- Automatically create profile from Supabase Auth metadata on signup
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_role text;
+  v_name text;
+begin
+  v_role := coalesce(new.raw_user_meta_data ->> 'role', 'tenant');
+  if v_role not in ('tenant', 'landlord') then
+    v_role := 'tenant';
+  end if;
+  v_name := trim(coalesce(new.raw_user_meta_data ->> 'full_name', split_part(new.email, '@', 1)));
+  if char_length(v_name) < 2 then
+    v_name := 'User';
+  end if;
+
+  insert into public.profiles (id, full_name, email, role)
+  values (new.id, v_name, lower(new.email), v_role)
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- 2. Public Properties Table (NO phone number or email stored here!)
+create table if not exists public.properties (
+  id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references public.profiles (id) on delete cascade,
+  owner_name text not null,
+  title text not null check (char_length(trim(title)) >= 5),
+  locality text not null check (char_length(trim(locality)) >= 2),
+  pincode text not null check (pincode ~ '^[0-9]{6}$'),
+  bhk text not null check (bhk in ('1 BHK', '2 BHK', '3 BHK')),
+  area_sqft integer not null check (area_sqft >= 200 and area_sqft <= 20000),
+  furnishing text not null check (furnishing in ('Fully Furnished', 'Semi-Furnished', 'Unfurnished')),
+  rent integer not null check (rent >= 5000),
+  deposit integer not null check (deposit >= 0),
+  maintenance integer not null default 0 check (maintenance >= 0),
+  available_from text not null default 'Immediate',
+  photo_url text not null default '',
+  description text not null check (char_length(trim(description)) >= 15),
+  rule_family boolean not null default true,
+  rule_working_professionals boolean not null default true,
+  rule_bachelors boolean not null default false,
+  rule_pets boolean not null default false,
+  rule_veg_only boolean not null default false,
+  feat_near_metro boolean not null default false,
+  feat_newly_renovated boolean not null default false,
+  feat_gated_society boolean not null default false,
+  status text not null default 'Available' check (status in ('Available', 'Occupied')),
+  verified_owner boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+alter table public.properties enable row level security;
+
+drop policy if exists "Anyone can read listings without private contacts" on public.properties;
+create policy "Anyone can read listings without private contacts"
+  on public.properties for select
+  using (true);
+
+drop policy if exists "Only landlords can create own listings" on public.properties;
+create policy "Only landlords can create own listings"
+  on public.properties for insert
+  with check (
+    auth.uid() = owner_id
+    and exists (select 1 from public.profiles where id = auth.uid() and role = 'landlord')
+  );
+
+drop policy if exists "Owners can update own listings" on public.properties;
+create policy "Owners can update own listings"
+  on public.properties for update
+  using (auth.uid() = owner_id)
+  with check (auth.uid() = owner_id);
+
+drop policy if exists "Owners can delete own listings" on public.properties;
+create policy "Owners can delete own listings"
+  on public.properties for delete
+  using (auth.uid() = owner_id);
+
+-- Prevent owners from self-granting verified_owner via client API
+create or replace function public.protect_verified_flag()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if tg_op = 'INSERT' and coalesce(auth.role(), '') in ('authenticated', 'anon') then
+    new.verified_owner := false;
+  elsif tg_op = 'UPDATE' and new.verified_owner is distinct from old.verified_owner then
+    if coalesce(auth.role(), '') in ('authenticated', 'anon') then
+      new.verified_owner := old.verified_owner;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_protect_verified_flag on public.properties;
+create trigger trg_protect_verified_flag
+  before insert or update on public.properties
+  for each row execute function public.protect_verified_flag();
+
+-- 3. Private Owner Contacts Table (select policy added after visit_requests exists)
+create table if not exists public.property_contacts (
+  property_id uuid primary key references public.properties (id) on delete cascade,
+  owner_id uuid not null references public.profiles (id) on delete cascade,
+  owner_email text not null,
+  owner_phone text not null check (char_length(regexp_replace(owner_phone, '\D', '', 'g')) >= 10),
+  created_at timestamptz not null default now()
+);
+
+alter table public.property_contacts enable row level security;
+
+drop policy if exists "Owner inserts own contact" on public.property_contacts;
+create policy "Owner inserts own contact"
+  on public.property_contacts for insert
+  with check (auth.uid() = owner_id);
+
+drop policy if exists "Owner updates own contact" on public.property_contacts;
+create policy "Owner updates own contact"
+  on public.property_contacts for update
+  using (auth.uid() = owner_id)
+  with check (auth.uid() = owner_id);
+
+-- 4. Visit Requests (must exist before property_contacts SELECT policy)
+create table if not exists public.visit_requests (
+  id uuid primary key default gen_random_uuid(),
+  property_id uuid not null references public.properties (id) on delete cascade,
+  owner_id uuid not null references public.profiles (id) on delete cascade,
+  tenant_id uuid not null references public.profiles (id) on delete cascade,
+  tenant_name text not null,
+  tenant_email text not null,
+  timeline text not null,
+  occupant_profile text not null check (occupant_profile in ('Family', 'Working Professionals', 'Bachelors', 'Students')),
+  visit_slot text not null,
+  budget_confirmed boolean not null check (budget_confirmed = true),
+  intro_note text not null check (char_length(trim(intro_note)) >= 15),
+  status text not null default 'Pending' check (status in ('Pending', 'Accepted', 'Declined', 'Spam')),
+  created_at timestamptz not null default now(),
+  unique (property_id, tenant_id)
+);
+
+alter table public.visit_requests enable row level security;
+
+drop policy if exists "Tenant reads own requests" on public.visit_requests;
+create policy "Tenant reads own requests"
+  on public.visit_requests for select
+  using (auth.uid() = tenant_id);
+
+drop policy if exists "Owner reads requests for own listings" on public.visit_requests;
+create policy "Owner reads requests for own listings"
+  on public.visit_requests for select
+  using (auth.uid() = owner_id);
+
+-- Enforce property status = Available and allowed occupant_profile on insert
+create or replace function public.validate_visit_request()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_prop public.properties%rowtype;
+begin
+  select * into v_prop from public.properties where id = new.property_id;
+  if not found then
+    raise exception 'Property not found.';
+  end if;
+  if v_prop.status <> 'Available' then
+    raise exception 'This property is occupied and no longer accepts visit requests.';
+  end if;
+  if new.occupant_profile = 'Family' and not v_prop.rule_family then
+    raise exception 'This property does not accept Family profiles.';
+  end if;
+  if new.occupant_profile = 'Working Professionals' and not v_prop.rule_working_professionals then
+    raise exception 'This property does not accept Working Professionals.';
+  end if;
+  if new.occupant_profile in ('Bachelors', 'Students') and not v_prop.rule_bachelors then
+    raise exception 'This property does not accept Bachelors or Students.';
+  end if;
+
+  new.owner_id := v_prop.owner_id;
+  new.status := 'Pending';
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_validate_visit_request on public.visit_requests;
+create trigger trg_validate_visit_request
+  before insert on public.visit_requests
+  for each row execute function public.validate_visit_request();
+
+drop policy if exists "Tenants can insert own visit requests" on public.visit_requests;
+create policy "Tenants can insert own visit requests"
+  on public.visit_requests for insert
+  with check (
+    auth.uid() = tenant_id
+    and exists (select 1 from public.profiles where id = auth.uid() and role = 'tenant')
+  );
+
+drop policy if exists "Owners can update request status for own listings" on public.visit_requests;
+create policy "Owners can update request status for own listings"
+  on public.visit_requests for update
+  using (auth.uid() = owner_id)
+  with check (auth.uid() = owner_id);
+
+-- Now safe to add SELECT policy on property_contacts referencing visit_requests
+drop policy if exists "Owner or accepted tenant can read private contact" on public.property_contacts;
+create policy "Owner or accepted tenant can read private contact"
+  on public.property_contacts for select
+  using (
+    auth.uid() = owner_id
+    or exists (
+      select 1 from public.visit_requests vr
+      where vr.property_id = property_contacts.property_id
+        and vr.tenant_id = auth.uid()
+        and vr.status = 'Accepted'
+    )
+  );
+
+-- 5. Notification Log (scoped strictly to recipient user_id)
+create table if not exists public.notifications (
+  id uuid primary key default gen_random_uuid(),
+  recipient_id uuid not null references public.profiles (id) on delete cascade,
+  recipient_email text not null,
+  subject text not null,
+  body text not null,
+  created_at timestamptz not null default now()
+);
+
+alter table public.notifications enable row level security;
+
+drop policy if exists "Users read only own notifications" on public.notifications;
+create policy "Users read only own notifications"
+  on public.notifications for select
+  using (auth.uid() = recipient_id);
+
+drop policy if exists "Authenticated users can insert notifications" on public.notifications;
+create policy "Authenticated users can insert notifications"
+  on public.notifications for insert
+  with check (auth.role() = 'authenticated');
+
+-- 6. Storage Bucket for real landlord-uploaded property photos
+insert into storage.buckets (id, name, public)
+values ('property-photos', 'property-photos', true)
+on conflict (id) do nothing;
+
+drop policy if exists "Public read property photos" on storage.objects;
+create policy "Public read property photos"
+  on storage.objects for select
+  using (bucket_id = 'property-photos');
+
+drop policy if exists "Landlords upload own photos" on storage.objects;
+create policy "Landlords upload own photos"
+  on storage.objects for insert
+  with check (
+    bucket_id = 'property-photos'
+    and auth.uid()::text = (storage.foldername(name))[1]
+    and exists (select 1 from public.profiles where id = auth.uid() and role = 'landlord')
+  );
+
+drop policy if exists "Landlords delete own photos" on storage.objects;
+create policy "Landlords delete own photos"
+  on storage.objects for delete
+  using (
+    bucket_id = 'property-photos'
+    and auth.uid()::text = (storage.foldername(name))[1]
+  );
