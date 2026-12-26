@@ -624,7 +624,7 @@ main {
 
 @media (min-width: 1024px) {
   .search-grid {
-    grid-template-columns: 1.35fr 0.9fr 1.05fr 1.2fr auto;
+    grid-template-columns: 1.45fr 0.85fr 0.85fr 1.05fr auto;
     gap: 0;
   }
 }

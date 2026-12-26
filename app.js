@@ -829,17 +829,20 @@ function renderCategoryChips() {
 }
 
 function updateLocalityPills() {
-  const currentPin = document.getElementById('search-pincode').value;
+  const currentPin = document.getElementById('search-pincode').value.replace(/\D/g, '').trim();
+  const currentArea = document.getElementById('search-area').value.trim().toLowerCase();
   document.querySelectorAll('#popular-localities .locality-pill').forEach((btn) => {
-    btn.classList.toggle('is-active', btn.dataset.pincode === currentPin);
+    const pinMatch = currentPin && btn.dataset.pincode === currentPin;
+    const areaMatch = !currentPin && currentArea && String(btn.dataset.area || '').toLowerCase() === currentArea;
+    btn.classList.toggle('is-active', Boolean(pinMatch || areaMatch));
   });
 }
 
 function getFilteredListings() {
-  const pin = document.getElementById('search-pincode').value;
+  const areaQuery = document.getElementById('search-area').value.trim().toLowerCase();
+  const pinQuery = document.getElementById('search-pincode').value.replace(/\D/g, '').trim();
   const bhk = document.getElementById('search-bhk').value;
   const profile = document.getElementById('search-profile').value;
-  const keyword = document.getElementById('search-keyword').value.trim().toLowerCase();
   const availableOnly = document.getElementById('toggle-available-only').checked;
   const sort = document.getElementById('sort-select').value;
 
@@ -848,13 +851,13 @@ function getFilteredListings() {
     const features = p.features || {};
 
     if (availableOnly && p.status !== 'Available') return false;
-    if (pin !== 'ALL' && p.pincode !== pin) return false;
+    if (pinQuery && !String(p.pincode || '').startsWith(pinQuery)) return false;
     if (bhk !== 'ALL' && p.bhk !== bhk) return false;
     if (profile !== 'ALL' && !isProfileAllowedForProperty(profile, p)) return false;
 
-    if (keyword) {
-      const haystack = `${p.title} ${p.locality} ${p.pincode} ${p.description} ${p.furnishing}`.toLowerCase();
-      if (!haystack.includes(keyword)) return false;
+    if (areaQuery) {
+      const haystack = `${p.locality} ${p.title} ${p.description} ${p.furnishing}`.toLowerCase();
+      if (!haystack.includes(areaQuery)) return false;
     }
 
     if (activeCategory === 'PETS' && !rules.pets) return false;
@@ -909,7 +912,7 @@ function renderListings() {
     grid.innerHTML = '';
     empty.classList.remove('hidden');
     emptyTitle.textContent = 'No flats listed yet';
-    emptyDesc.textContent = 'Only real homes posted directly by landlords appear here. Sign in as a landlord to publish the first ₹0 brokerage flat.';
+    emptyDesc.textContent = 'Only real homes posted directly by owners appear here. Check back soon as new ₹0 brokerage flats are added.';
     resetBtn.classList.add('hidden');
     return;
   }
@@ -920,7 +923,7 @@ function renderListings() {
     grid.innerHTML = '';
     empty.classList.remove('hidden');
     emptyTitle.textContent = 'No flats match those exact filters';
-    emptyDesc.textContent = 'Try switching to "All Mumbai Pincodes", clearing your keyword, or removing a category filter.';
+    emptyDesc.textContent = 'Try clearing the area name, pincode, or category filters to see all available homes.';
     resetBtn.classList.remove('hidden');
     return;
   }
@@ -978,10 +981,10 @@ function renderListings() {
 }
 
 function resetAllFilters() {
-  document.getElementById('search-pincode').value = 'ALL';
+  document.getElementById('search-area').value = '';
+  document.getElementById('search-pincode').value = '';
   document.getElementById('search-bhk').value = 'ALL';
   document.getElementById('search-profile').value = 'ALL';
-  document.getElementById('search-keyword').value = '';
   document.getElementById('sort-select').value = 'featured';
   document.getElementById('toggle-available-only').checked = false;
   activeCategory = 'ALL';
@@ -1872,7 +1875,6 @@ function bindEvents() {
   document.getElementById('brand-home-btn')?.addEventListener('click', () => switchMode('tenant'));
   document.getElementById('nav-tab-tenant')?.addEventListener('click', () => switchMode('tenant'));
   document.getElementById('nav-tab-landlord')?.addEventListener('click', () => switchMode('landlord'));
-  document.getElementById('btn-empty-landlord')?.addEventListener('click', () => switchMode('landlord'));
   document.getElementById('btn-open-email-log')?.addEventListener('click', () => {
     renderEmailLogs();
     openModal('modal-email-log');
@@ -1889,16 +1891,21 @@ function bindEvents() {
     e.preventDefault();
     renderListings();
   });
-  ['search-pincode', 'search-bhk', 'search-profile', 'sort-select', 'toggle-available-only'].forEach((id) => {
+  ['search-bhk', 'search-profile', 'sort-select', 'toggle-available-only'].forEach((id) => {
     document.getElementById(id)?.addEventListener('change', renderListings);
   });
-  document.getElementById('search-keyword')?.addEventListener('input', renderListings);
+  document.getElementById('search-area')?.addEventListener('input', renderListings);
+  document.getElementById('search-pincode')?.addEventListener('input', (e) => {
+    e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6);
+    renderListings();
+  });
   document.getElementById('btn-reset-filters')?.addEventListener('click', resetAllFilters);
 
   document.getElementById('popular-localities')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-pincode]');
     if (!btn) return;
-    document.getElementById('search-pincode').value = btn.dataset.pincode;
+    document.getElementById('search-area').value = btn.dataset.area || '';
+    document.getElementById('search-pincode').value = btn.dataset.pincode || '';
     renderListings();
   });
   document.getElementById('category-chips')?.addEventListener('click', (e) => {
@@ -1997,6 +2004,7 @@ function bindEvents() {
         openRoleNotice('Log out of Landlord mode to browse Tenant listings.');
         return;
       }
+      document.getElementById('search-area').value = '';
       document.getElementById('search-pincode').value = btn.dataset.footerPincode;
       switchMode('tenant');
       renderListings();

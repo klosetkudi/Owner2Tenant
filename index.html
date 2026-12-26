@@ -76,7 +76,7 @@
   <!-- ================= HEADER ================= -->
   <header class="site-header">
     <div class="container header-inner">
-      <button id="brand-home-btn" type="button" class="brand-btn" aria-label="Go to Owner2Tenant Tenant View">
+      <button id="brand-home-btn" type="button" class="brand-btn" aria-label="Go to Owner2Tenant Tenants section">
         <div class="brand-mark" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 10.5L12 3l9 7.5"></path>
@@ -95,7 +95,7 @@
 
       <nav class="mode-nav" aria-label="Workspace mode">
         <button id="nav-tab-tenant" type="button" class="mode-tab is-active" aria-pressed="true">
-          Tenant View
+          Tenants
         </button>
         <button id="nav-tab-landlord" type="button" class="mode-tab" aria-pressed="false">
           <span>For Landlords</span>
@@ -153,16 +153,13 @@
           <form id="tenant-search-form" class="search-bar" role="search" aria-label="Search direct-owner flats in Mumbai">
             <div class="search-grid">
               <div class="search-field">
-                <label for="search-pincode" class="search-label">Mumbai Pincode</label>
-                <select id="search-pincode" class="search-select">
-                  <option value="ALL">All Mumbai Pincodes</option>
-                  <option value="400064">400064 — Malad West</option>
-                  <option value="400067">400067 — Kandivali West</option>
-                  <option value="400092">400092 — Borivali West</option>
-                  <option value="400053">400053 — Andheri West</option>
-                  <option value="400050">400050 — Bandra West</option>
-                  <option value="400063">400063 — Goregaon East</option>
-                </select>
+                <label for="search-area" class="search-label">Area Name</label>
+                <input id="search-area" type="search" class="search-input" placeholder="e.g., Malad West, Andheri, Bandra..." autocomplete="off" />
+              </div>
+
+              <div class="search-field">
+                <label for="search-pincode" class="search-label">Pincode</label>
+                <input id="search-pincode" type="text" inputmode="numeric" maxlength="6" class="search-input" placeholder="e.g., 400064" autocomplete="off" />
               </div>
 
               <div class="search-field">
@@ -175,7 +172,7 @@
                 </select>
               </div>
 
-              <div class="search-field">
+              <div class="search-field no-border">
                 <label for="search-profile" class="search-label">Who's Moving In?</label>
                 <select id="search-profile" class="search-select">
                   <option value="ALL">Any Profile</option>
@@ -184,11 +181,6 @@
                   <option value="Bachelors">Bachelors</option>
                   <option value="Students">Students</option>
                 </select>
-              </div>
-
-              <div class="search-field no-border">
-                <label for="search-keyword" class="search-label">Keyword</label>
-                <input id="search-keyword" type="search" class="search-input" placeholder="Metro, Mindspace, park..." />
               </div>
 
               <div class="search-submit-wrap">
@@ -206,13 +198,13 @@
           <!-- Popular Mumbai Localities -->
           <div class="popular-strip" id="popular-localities">
             <span class="popular-label">Popular Mumbai Searches:</span>
-            <button type="button" class="locality-pill" data-pincode="400064">Malad West 400064</button>
-            <button type="button" class="locality-pill" data-pincode="400067">Kandivali 400067</button>
-            <button type="button" class="locality-pill" data-pincode="400092">Borivali 400092</button>
-            <button type="button" class="locality-pill" data-pincode="400063">Goregaon East 400063</button>
-            <button type="button" class="locality-pill" data-pincode="400053">Andheri West 400053</button>
-            <button type="button" class="locality-pill" data-pincode="400050">Bandra West 400050</button>
-            <button type="button" class="text-link-btn" data-pincode="ALL">Show All</button>
+            <button type="button" class="locality-pill" data-area="Malad West" data-pincode="400064">Malad West 400064</button>
+            <button type="button" class="locality-pill" data-area="Kandivali West" data-pincode="400067">Kandivali 400067</button>
+            <button type="button" class="locality-pill" data-area="Borivali West" data-pincode="400092">Borivali 400092</button>
+            <button type="button" class="locality-pill" data-area="Goregaon East" data-pincode="400063">Goregaon East 400063</button>
+            <button type="button" class="locality-pill" data-area="Andheri West" data-pincode="400053">Andheri West 400053</button>
+            <button type="button" class="locality-pill" data-area="Bandra West" data-pincode="400050">Bandra West 400050</button>
+            <button type="button" class="text-link-btn" data-area="" data-pincode="">Show All</button>
           </div>
         </div>
 
@@ -258,10 +250,9 @@
             </svg>
           </div>
           <h3 id="empty-title">No flats listed yet</h3>
-          <p id="empty-desc">Only real homes posted directly by landlords appear here. Sign in as a landlord to publish the first ₹0 brokerage flat.</p>
+          <p id="empty-desc">Only real homes posted directly by owners appear here. Check back soon as new ₹0 brokerage flats are added.</p>
           <div style="display:flex; flex-wrap:wrap; justify-content:center; gap:10px;">
             <button id="btn-reset-filters" type="button" class="btn btn-outline hidden">Show All Homes</button>
-            <button id="btn-empty-landlord" type="button" class="btn btn-primary">List Your Flat Free</button>
           </div>
         </div>
 
@@ -310,7 +301,7 @@
                 <span class="faq-plus" aria-hidden="true">+</span>
               </summary>
               <p class="faq-body">
-                Use the pincode search bar above (such as <strong>400064 Malad West</strong>, <strong>400067 Kandivali</strong>, <strong>400092 Borivali</strong>, or <strong>400053 Andheri West</strong>). Every listing on <strong>Owner2Tenant</strong> is posted as a direct owner-to-tenant rental with rent, deposit, maintenance, and society rules upfront — and zero broker commission.
+                Use the <strong>Area Name</strong> or <strong>Pincode</strong> search bars above (such as <strong>Malad West</strong> / <strong>400064</strong>, <strong>Kandivali</strong> / <strong>400067</strong>, <strong>Borivali</strong> / <strong>400092</strong>, or <strong>Andheri West</strong> / <strong>400053</strong>). Every listing on <strong>Owner2Tenant</strong> is posted as a direct owner-to-tenant rental with rent, deposit, maintenance, and society rules upfront — and zero broker commission.
               </p>
             </details>
 
