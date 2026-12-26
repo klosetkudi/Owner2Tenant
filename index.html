@@ -53,10 +53,10 @@
           },
           {
             "@type": "Question",
-            "name": "Do I need to complete a registered Leave and License agreement in Mumbai?",
+            "name": "Is Owner2Tenant responsible for verification, documentation, or agreements?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. Owner2Tenant is a free discovery and visit-request platform only. Once both sides connect, verify ownership documents and execute a registered Leave and License agreement offline before transferring any deposit."
+              "text": "No. Owner2Tenant is only for discovery and visit requests. Tenants and landlords must evaluate each other mutually and independently complete all due diligence and documentation, including ownership and identity checks, a registered Leave and License agreement, society NOC, and police verification, before transferring any deposit."
             }
           }
         ]
@@ -134,12 +134,12 @@
         <div class="hero-block">
           <div class="hero-top">
             <div class="hero-copy">
-              <p class="hero-eyebrow">Free Direct Owner-to-Tenant Website · Mumbai</p>
+              <p class="hero-eyebrow">Free Direct Owner-to-Tenant · Mumbai</p>
               <h1 class="hero-title">
                 Rent a Great Home Direct From the Owner in Mumbai — <span class="accent">Without Paying a Month's Brokerage</span>
               </h1>
               <p class="hero-subtitle">
-                A quiet meeting place where landlords and serious tenants connect directly. Phone numbers stay hidden until approved, every listing is <strong>₹0 brokerage</strong>, and you browse with complete privacy.
+                A marketplace where landlords and serious tenants connect directly. Phone numbers stay hidden until approved, every listing is <strong>₹0 brokerage</strong>, and you browse with complete privacy.
               </p>
             </div>
 
@@ -260,8 +260,8 @@
         <section class="editorial-section" aria-labelledby="compare-heading">
           <div class="section-heading">
             <span class="section-eyebrow">Why Owner2Tenant Exists</span>
-            <h2 id="compare-heading">Stop Wasting Weekends On Broker Callbacks, Fake Photos &amp; Surprise Commission Bills</h2>
-            <p>A calm, honest way to rent a flat in Mumbai — without handing over ₹30,000 to ₹85,000 just for a phone number.</p>
+            <h2 id="compare-heading">Stop Wasting Weekends On Broker Callbacks, Fake Photos &amp; Brokerage</h2>
+            <p>A calm, honest way to rent a flat in Mumbai — without paying brokerage for finalizing the house.</p>
           </div>
 
           <div class="compare-grid">
@@ -271,7 +271,6 @@
                 <li><span class="sym" aria-hidden="true">✕</span><span>Paying 1 full month's rent as brokerage just to unlock an owner's contact.</span></li>
                 <li><span class="sym" aria-hidden="true">✕</span><span>Public phone numbers scraped by agents, triggering 30+ spam calls a day.</span></li>
                 <li><span class="sym" aria-hidden="true">✕</span><span>Reposted bait-and-switch flats that were rented out three weeks ago.</span></li>
-                <li><span class="sym" aria-hidden="true">✕</span><span>Mandatory mobile OTP walls before you can even see basic details.</span></li>
               </ul>
             </div>
 
@@ -317,21 +316,11 @@
 
             <details class="faq-item">
               <summary>
-                <span>Do I still need a Leave and License agreement in Mumbai?</span>
+                <span>Is Owner2Tenant responsible for verification, documentation, or agreements?</span>
                 <span class="faq-plus" aria-hidden="true">+</span>
               </summary>
               <p class="faq-body">
-                Yes. Owner2Tenant is strictly a free discovery and visit-request website — we do not hold deposits or act as a broker. Once both landlord and tenant agree on terms, verify ownership documents and complete a registered <strong>Leave and License agreement in Mumbai</strong> along with society NOC and police verification before transferring any money.
-              </p>
-            </details>
-
-            <details class="faq-item">
-              <summary>
-                <span>Why does Owner2Tenant use email-only login instead of mobile OTP?</span>
-                <span class="faq-plus" aria-hidden="true">+</span>
-              </summary>
-              <p class="faq-body">
-                To protect your privacy from cold callers and keep the platform 100% free. Using a proper email ID lets landlords receive Visit Request notifications and confirm matches without exposing anyone's mobile number on the open web.
+                No. <strong>Owner2Tenant is only for discovery</strong> and visit requests — we do not act as a broker, hold deposits, or verify properties or users on your behalf. Tenants and landlords must evaluate each other mutually and independently complete all due diligence and documentation, including identity and ownership checks, a registered <strong>Leave and License agreement</strong>, society NOC, and <strong>police verification</strong>, before transferring any money.
               </p>
             </details>
           </div>
@@ -594,7 +583,7 @@
             <span class="brand-badge" style="display:inline-block;">Mumbai</span>
           </div>
           <p class="footer-text">
-            A free, privacy-first meeting place for direct owner-to-tenant residential rentals in Mumbai. Verify ownership documents and register a Leave &amp; License agreement offline before transferring any deposit.
+            A free, privacy-first marketplace for direct owner-to-tenant residential rentals in Mumbai. Verify ownership documents and register a Leave &amp; License agreement offline before transferring any deposit.
           </p>
         </div>
 
@@ -827,6 +816,63 @@
 
           <button type="submit" id="vr-submit-btn" class="btn btn-primary btn-block">
             Send Structured Visit Request
+          </button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL: FLAG / REPORT LISTING ================= -->
+  <div id="modal-flag" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="flag-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="flag-modal-title">Flag / Report Listing</h3>
+          <p id="flag-property-subtitle" class="modal-subtitle">Property Title</p>
+        </div>
+        <button type="button" class="close-btn" data-close-modal="modal-flag" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="flag-listing-form" class="space-y-md" novalidate>
+          <div class="notice-box error" style="font-weight:500;">
+            <span>Help keep Owner2Tenant broker-free and up to date. Your identity is kept private and never shown to the lister.</span>
+          </div>
+
+          <div id="flag-error" class="notice-box error hidden" role="alert"></div>
+
+          <div>
+            <span class="field-label">Select Reason *</span>
+            <div class="flag-reason-list">
+              <label class="flag-reason-tile">
+                <input type="radio" name="flag-reason" value="Broker / Agent has listed this flat" checked />
+                <span>Broker / Agent has listed this flat</span>
+              </label>
+              <label class="flag-reason-tile">
+                <input type="radio" name="flag-reason" value="Flat is no longer vacant" />
+                <span>Flat is no longer vacant</span>
+              </label>
+              <label class="flag-reason-tile">
+                <input type="radio" name="flag-reason" value="Misleading photos or details" />
+                <span>Misleading photos or details</span>
+              </label>
+              <label class="flag-reason-tile">
+                <input type="radio" name="flag-reason" value="Other" />
+                <span>Other</span>
+              </label>
+            </div>
+          </div>
+
+          <div>
+            <label for="flag-note" class="field-label">Additional Details <span class="field-hint">(optional, max 300 chars)</span></label>
+            <textarea id="flag-note" rows="3" maxlength="300" class="field-control" placeholder="e.g., Asked for brokerage fee over call, or flat was rented out last week."></textarea>
+          </div>
+
+          <button type="submit" id="flag-submit-btn" class="flag-btn" style="padding:12px 18px; background:#dc2626; color:#ffffff; border-color:#dc2626;">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"></path>
+              <line x1="4" y1="22" x2="4" y2="15"></line>
+            </svg>
+            <span>Submit Red Flag</span>
           </button>
         </form>
       </div>

@@ -16,6 +16,7 @@ const KEYS = {
   ACCOUNTS: 'o2t_accounts_v3',
   REQUESTS: 'o2t_requests_v3',
   EMAILS: 'o2t_emails_v3',
+  FLAGS: 'o2t_flags_v3',
 };
 
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
@@ -161,6 +162,8 @@ let currentUser = supa ? null : loadLocal(KEYS.USER, null);
 let accounts = supa ? [] : loadLocal(KEYS.ACCOUNTS, []);
 let requests = supa ? [] : loadLocal(KEYS.REQUESTS, []);
 let emailLogs = supa ? [] : loadLocal(KEYS.EMAILS, []);
+let flags = supa ? [] : loadLocal(KEYS.FLAGS, []);
+let flagCountsByProperty = {};
 
 let activeMode = 'tenant';
 let authTab = 'signin';
@@ -168,6 +171,7 @@ let activeCategory = 'ALL';
 let activeInboxFilter = 'ALL';
 let selectedPropertyId = null;
 let pendingPropertyId = null;
+let flagPropertyId = null;
 let confirmCallback = null;
 let uploadedPhotoDataUrl = '';
 let uploadedPhotoFile = null;
@@ -274,6 +278,20 @@ async function hydrateFromSupabase() {
   contactsByProperty = {};
   requests = [];
   emailLogs = [];
+  flags = [];
+  flagCountsByProperty = {};
+
+  // Anonymous aggregate flag counts (never exposes reporter identity)
+  try {
+    const { data: countRows, error: countErr } = await supa.rpc('get_property_flag_counts');
+    if (!countErr && Array.isArray(countRows)) {
+      countRows.forEach((row) => {
+        flagCountsByProperty[row.property_id] = Number(row.flag_count || 0);
+      });
+    }
+  } catch {
+    // Migration not run yet; ignore cleanly
+  }
 
   if (currentUser) {
     const { data: reqRows } = await supa
@@ -304,6 +322,27 @@ async function hydrateFromSupabase() {
       body: n.body,
       time: formatTimeLabel(n.created_at),
     }));
+
+    if (currentUser.role === 'tenant') {
+      try {
+        const { data: flagRows, error: flagErr } = await supa
+          .from('listing_flags')
+          .select('id, property_id, reporter_id, reporter_email, reason, note, created_at');
+        if (!flagErr && Array.isArray(flagRows)) {
+          flags = flagRows.map((f) => ({
+            id: f.id,
+            propertyId: f.property_id,
+            reporterId: f.reporter_id,
+            reporterEmail: f.reporter_email,
+            reason: f.reason,
+            note: f.note || '',
+            createdAt: formatTimeLabel(f.created_at),
+          }));
+        }
+      } catch {
+        // Migration not run yet; ignore cleanly
+      }
+    }
   }
 }
 
@@ -374,6 +413,20 @@ function getUnlockedContact(property) {
     return { ownerEmail: property.ownerEmail, ownerPhone: property.ownerPhone };
   }
   return null;
+}
+
+function getMyFlagForProperty(propertyId) {
+  if (!currentUser || currentUser.role !== 'tenant') return null;
+  if (supa) {
+    return flags.find((f) => f.propertyId === propertyId && f.reporterId === currentUser.id) || null;
+  }
+  const email = normalizeEmail(currentUser.email);
+  return flags.find((f) => f.propertyId === propertyId && normalizeEmail(f.reporterEmail) === email) || null;
+}
+
+function getFlagCountForProperty(propertyId) {
+  if (supa) return Number(flagCountsByProperty[propertyId] || 0);
+  return flags.filter((f) => f.propertyId === propertyId).length;
 }
 
 // ==========================================================================
@@ -681,15 +734,18 @@ async function handleLogout() {
     requests = [];
     emailLogs = [];
     contactsByProperty = {};
+    flags = [];
   }
   currentUser = null;
   pendingPropertyId = null;
   selectedPropertyId = null;
+  flagPropertyId = null;
   if (!supa) saveLocal(KEYS.USER, null);
 
   closeDrawerRequests();
   closeModal('modal-detail');
   closeModal('modal-visit');
+  closeModal('modal-flag');
   closeModal('modal-email-log');
   renderAuthNav();
   switchMode('tenant');
@@ -936,6 +992,7 @@ function renderListings() {
       const visStatus = myReq ? tenantVisibleStatus(myReq.status) : null;
       const rules = p.rules || {};
       const features = p.features || {};
+      const flagCount = getFlagCountForProperty(p.id);
 
       let reqBadge = '';
       if (visStatus === 'Accepted') reqBadge = `<span class="req-pill accepted">✓ Contact Unlocked</span>`;
@@ -952,6 +1009,7 @@ function renderListings() {
             <div class="media-badges">
               <span class="media-badge light">₹0 Brokerage</span>
               ${p.verifiedOwner ? `<span class="media-badge verified">✓ Owner</span>` : `<span class="media-badge self">Self-Listed</span>`}
+              ${flagCount > 0 ? `<span class="media-badge flagged" title="Reported by tenants">⚑ Flagged (${flagCount})</span>` : ''}
             </div>
             ${p.status === 'Occupied' ? `<div class="occupied-overlay"><span>Occupied</span></div>` : ''}
             ${reqBadge ? `<div class="media-status-bottom">${reqBadge}</div>` : ''}
@@ -1117,12 +1175,139 @@ function openPropertyDetail(id) {
           <div class="price-row"><span>Brokerage Fee</span><strong style="color:var(--brand-dark);">₹0 (Free)</strong></div>
         </div>
         ${actionArea}
+        <div class="flag-divider">
+          ${(() => {
+            const myFlag = getMyFlagForProperty(p.id);
+            const totalFlags = getFlagCountForProperty(p.id);
+            const countNote = totalFlags > 0
+              ? `<p class="helper-note" style="color:var(--danger-ink); margin-bottom:8px;">⚑ ${totalFlags} ${totalFlags === 1 ? 'tenant has' : 'tenants have'} flagged this listing.</p>`
+              : '';
+            if (myFlag) {
+              return `
+                ${countNote}
+                <button type="button" disabled class="flag-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"></path>
+                    <line x1="4" y1="22" x2="4" y2="15" stroke="currentColor" stroke-width="2"></line>
+                  </svg>
+                  <span>Flagged by You</span>
+                </button>
+                <p class="helper-note">Reason: ${escapeHtml(myFlag.reason)}</p>
+              `;
+            }
+            return `
+              ${countNote}
+              <button type="button" class="flag-btn" data-flag-property="${escapeHtml(p.id)}">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"></path>
+                  <line x1="4" y1="22" x2="4" y2="15"></line>
+                </svg>
+                <span>Red Flag / Report Listing</span>
+              </button>
+              <p class="helper-note">Broker listed or no longer vacant? Flag anonymously.</p>
+            `;
+          })()}
+        </div>
       </aside>
     </div>
   `;
 
   attachPhotoFallbacks(content);
   openModal('modal-detail');
+}
+
+// ==========================================================================
+// Red-Flag / Report Listing Workflow (Broker listed, no longer vacant, etc.)
+// ==========================================================================
+
+function openFlagModal(propId) {
+  if (!currentUser) {
+    closeModal('modal-detail');
+    pendingPropertyId = propId;
+    openModal('modal-login');
+    return;
+  }
+  if (currentUser.role !== 'tenant') {
+    showToast('Only tenants can flag listings.', 'error');
+    return;
+  }
+  const p = listings.find((x) => x.id === propId);
+  if (!p) return;
+  if (getMyFlagForProperty(p.id)) {
+    showToast('You have already flagged this listing.', 'info');
+    return;
+  }
+
+  flagPropertyId = propId;
+  document.getElementById('flag-property-subtitle').textContent = `${p.title} · ${p.locality}`;
+  document.getElementById('flag-note').value = '';
+  document.getElementById('flag-error').classList.add('hidden');
+  const firstRadio = document.querySelector('input[name="flag-reason"]');
+  if (firstRadio) firstRadio.checked = true;
+
+  closeModal('modal-detail');
+  openModal('modal-flag');
+}
+
+async function handleSubmitFlag(e) {
+  e.preventDefault();
+  const errBox = document.getElementById('flag-error');
+  const submitBtn = document.getElementById('flag-submit-btn');
+  const p = listings.find((x) => x.id === flagPropertyId);
+  if (!p || !currentUser || currentUser.role !== 'tenant') return;
+
+  if (getMyFlagForProperty(p.id)) {
+    errBox.textContent = 'You have already flagged this listing.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+
+  const reason = document.querySelector('input[name="flag-reason"]:checked')?.value || 'Other';
+  const note = document.getElementById('flag-note').value.trim().slice(0, 300);
+  submitBtn.disabled = true;
+  errBox.classList.add('hidden');
+
+  try {
+    if (supa) {
+      const { error } = await supa.from('listing_flags').insert({
+        property_id: p.id,
+        reporter_id: currentUser.id,
+        reporter_email: currentUser.email,
+        reason,
+        note,
+      });
+      if (error) {
+        if (error.message && error.message.toLowerCase().includes('listing_flags')) {
+          errBox.textContent = 'Flagging table is not enabled in Supabase yet. Run supabase/add_listing_flags.sql in SQL Editor.';
+        } else if (error.code === '23505') {
+          errBox.textContent = 'You have already flagged this listing.';
+        } else {
+          errBox.textContent = error.message;
+        }
+        errBox.classList.remove('hidden');
+        return;
+      }
+      await hydrateFromSupabase();
+    } else {
+      flags.unshift({
+        id: 'flag-' + Date.now(),
+        propertyId: p.id,
+        reporterId: currentUser.id,
+        reporterEmail: currentUser.email,
+        reason,
+        note,
+        createdAt: 'Just now',
+      });
+      saveLocal(KEYS.FLAGS, flags);
+    }
+
+    flagPropertyId = null;
+    closeModal('modal-flag');
+    renderListings();
+    showToast('Listing flagged. Thank you for keeping Owner2Tenant clean.', 'success');
+  } finally {
+    submitBtn.disabled = false;
+  }
 }
 
 // ==========================================================================
@@ -1789,9 +1974,11 @@ function deleteListing(id) {
       } else {
         listings = listings.filter((p) => p.id !== id);
         requests = requests.filter((r) => r.propertyId !== id);
+        flags = flags.filter((f) => f.propertyId !== id);
         delete contactsByProperty[id];
         saveLocal(KEYS.LISTINGS, listings);
         saveLocal(KEYS.REQUESTS, requests);
+        saveLocal(KEYS.FLAGS, flags);
         saveLocal(KEYS.CONTACTS, contactsByProperty);
       }
       renderLandlordListings();
@@ -1857,6 +2044,8 @@ function clearLocalBrowserData() {
       contactsByProperty = {};
       requests = [];
       emailLogs = [];
+      flags = [];
+      flagCountsByProperty = {};
       accounts = [];
       currentUser = null;
       renderAuthNav();
@@ -1942,6 +2131,11 @@ function bindEvents() {
       openVisitRequestModal(visitBtn.dataset.visitProperty);
       return;
     }
+    const flagBtn = e.target.closest('[data-flag-property]');
+    if (flagBtn) {
+      openFlagModal(flagBtn.dataset.flagProperty);
+      return;
+    }
     handleCopyClick(e);
   });
   document.getElementById('tenant-requests-list')?.addEventListener('click', handleCopyClick);
@@ -1964,6 +2158,7 @@ function bindEvents() {
   });
 
   document.getElementById('visit-request-form')?.addEventListener('submit', handleSubmitVisitRequest);
+  document.getElementById('flag-listing-form')?.addEventListener('submit', handleSubmitFlag);
   document.getElementById('lp-photo-file')?.addEventListener('change', handlePhotoFileChange);
   document.getElementById('list-property-form')?.addEventListener('submit', handlePublishProperty);
   document.getElementById('lp-pincode')?.addEventListener('input', (e) => {
