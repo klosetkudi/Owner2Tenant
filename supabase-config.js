@@ -1,12 +1,10 @@
 /* ==========================================================================
    Owner2Tenant — Supabase Client Configuration
-   Paste your Supabase Project URL and Publishable (anon) key below after
-   running supabase/schema.sql in your Supabase SQL Editor.
-
-   NEVER put your service_role / secret key in frontend code!
+   Uses the public Project URL (base domain, without /rest/v1/) and the
+   public Publishable key (safe for frontend code with Row Level Security).
    ========================================================================== */
 
 window.O2T_SUPABASE_CONFIG = {
-  url: '',      // e.g. 'https://your-project-ref.supabase.co'
-  anonKey: '',  // e.g. 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...'
+  url: 'https://ahddhnauqmbxmuiobpxd.supabase.co',
+  anonKey: 'sb_publishable_lHS44anYfT7_-ixecJzmlg_DOHlWD5o',
 };
