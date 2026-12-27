@@ -38,10 +38,57 @@ const CATEGORIES = [
 ];
 
 // ==========================================================================
-// Supabase Client Initialization (only active when configured)
+// Clerk + Supabase Client Initialization (Third-Party Auth)
 // ==========================================================================
 
 const supaCfg = window.O2T_SUPABASE_CONFIG || {};
+const clerkCfg = window.O2T_CLERK_CONFIG || {};
+
+const isClerkConfigured = Boolean(
+  clerkCfg.publishableKey &&
+  typeof clerkCfg.publishableKey === 'string' &&
+  clerkCfg.publishableKey.startsWith('pk_')
+);
+
+let clerkInstance = null;
+let clerkInitPromise = null;
+let pendingClerkVerify = null;
+let lastProfileSyncError = '';
+
+function ensureClerkLoaded() {
+  if (!isClerkConfigured) return Promise.resolve(null);
+  if (clerkInstance && clerkInstance.loaded) return Promise.resolve(clerkInstance);
+  if (clerkInitPromise) return clerkInitPromise;
+
+  clerkInitPromise = new Promise((resolve) => {
+    const start = Date.now();
+    const check = async () => {
+      if (window.Clerk) {
+        try {
+          if (!window.Clerk.loaded) {
+            await window.Clerk.load();
+          }
+          clerkInstance = window.Clerk;
+          resolve(clerkInstance);
+        } catch (err) {
+          console.error('Clerk load failed:', err);
+          resolve(null);
+        }
+        return;
+      }
+      if (Date.now() - start > 12000) {
+        console.error('Clerk JS script did not finish loading in time.');
+        resolve(null);
+        return;
+      }
+      setTimeout(check, 100);
+    };
+    check();
+  });
+
+  return clerkInitPromise;
+}
+
 const isSupabaseConfigured = Boolean(
   supaCfg.url &&
   supaCfg.anonKey &&
@@ -52,7 +99,23 @@ const isSupabaseConfigured = Boolean(
 );
 
 const supa = isSupabaseConfigured
-  ? window.supabase.createClient(supaCfg.url, supaCfg.anonKey)
+  ? window.supabase.createClient(
+      supaCfg.url,
+      supaCfg.anonKey,
+      isClerkConfigured
+        ? {
+            accessToken: async () => {
+              try {
+                const clerk = clerkInstance || (await ensureClerkLoaded());
+                if (!clerk || !clerk.session) return null;
+                return (await clerk.session.getToken()) ?? null;
+              } catch {
+                return null;
+              }
+            },
+          }
+        : undefined
+    )
   : null;
 
 // ==========================================================================
@@ -267,27 +330,90 @@ function mapRequestRow(row, propertyMap) {
 
 async function hydrateFromSupabase() {
   if (!supa) return;
+  lastProfileSyncError = '';
 
-  const { data: sessionData } = await supa.auth.getSession();
-  const sessionUser = sessionData?.session?.user || null;
+  let authUserId = null;
+  let clerkUser = null;
 
-  if (sessionUser) {
+  if (isClerkConfigured) {
+    const clerk = await ensureClerkLoaded();
+    if (clerk && clerk.user && clerk.session) {
+      clerkUser = clerk.user;
+      authUserId = clerk.user.id;
+    }
+  } else {
+    const { data: sessionData } = await supa.auth.getSession();
+    authUserId = sessionData?.session?.user?.id || null;
+  }
+
+  if (authUserId) {
     let prof = null;
     const { data: profWithPhone, error: profErr } = await supa
       .from('profiles')
       .select('id, full_name, email, phone, role')
-      .eq('id', sessionUser.id)
+      .eq('id', authUserId)
       .maybeSingle();
 
     if (profErr) {
-      const { data: profLegacy } = await supa
-        .from('profiles')
-        .select('id, full_name, email, role')
-        .eq('id', sessionUser.id)
-        .maybeSingle();
-      prof = profLegacy;
+      const msg = String(profErr.message || '').toLowerCase();
+      if (isClerkConfigured && (msg.includes('invalid input syntax for type uuid') || msg.includes('jwt') || msg.includes('no suitable key') || profErr.code === '22P02')) {
+        lastProfileSyncError = 'Please enable Clerk in Supabase Third-Party Auth and run supabase/switch_to_clerk_auth.sql in SQL Editor.';
+      } else {
+        const { data: profLegacy } = await supa
+          .from('profiles')
+          .select('id, full_name, email, role')
+          .eq('id', authUserId)
+          .maybeSingle();
+        prof = profLegacy;
+      }
     } else {
       prof = profWithPhone;
+    }
+
+    // First-time Clerk login/verification: create public.profiles row in Supabase
+    if (!prof && isClerkConfigured && clerkUser && !lastProfileSyncError) {
+      const meta = clerkUser.unsafeMetadata || {};
+      const email = normalizeEmail(
+        pendingClerkVerify?.email ||
+        clerkUser.primaryEmailAddress?.emailAddress ||
+        clerkUser.emailAddresses?.[0]?.emailAddress ||
+        ''
+      );
+      const rawName = String(pendingClerkVerify?.name || meta.full_name || clerkUser.fullName || email.split('@')[0] || 'User').trim();
+      const safeName = rawName.length >= 2 ? rawName : 'User';
+      const phone = normalizePhone(pendingClerkVerify?.phone || meta.phone || '');
+      const rawRole = pendingClerkVerify?.role || meta.role || authContextRole || 'tenant';
+      const safeRole = rawRole === 'landlord' ? 'landlord' : 'tenant';
+
+      const { data: insertedProf, error: insertErr } = await supa
+        .from('profiles')
+        .insert({
+          id: authUserId,
+          full_name: safeName,
+          email,
+          phone,
+          role: safeRole,
+        })
+        .select('id, full_name, email, phone, role')
+        .single();
+
+      if (insertErr) {
+        const errMsg = String(insertErr.message || '').toLowerCase();
+        if (errMsg.includes('permanently blocked')) {
+          lastProfileSyncError = 'This email address or mobile number is permanently blocked from creating a new account.';
+        } else if (errMsg.includes('mobile number already exists')) {
+          lastProfileSyncError = 'An account with this mobile number already exists. Please sign in instead.';
+        } else if (errMsg.includes('invalid input syntax for type uuid')) {
+          lastProfileSyncError = 'Please enable Clerk in Supabase Third-Party Auth and run supabase/switch_to_clerk_auth.sql in SQL Editor.';
+        } else {
+          lastProfileSyncError = insertErr.message || 'Could not create profile in Supabase.';
+        }
+        try {
+          if (clerkInstance) await clerkInstance.signOut();
+        } catch {}
+      } else {
+        prof = insertedProf;
+      }
     }
 
     if (prof) {
@@ -559,7 +685,11 @@ function closeModal(id) {
   const el = document.getElementById(id);
   if (!el) return;
   el.classList.add('hidden');
-  if (id === 'modal-login' && !currentUser) pendingPropertyId = null;
+  if (id === 'modal-login') {
+    if (!currentUser) pendingPropertyId = null;
+    if (typeof hideVerifyStep === 'function') hideVerifyStep();
+    pendingClerkVerify = null;
+  }
   if (id === 'modal-flag') flagPropertyId = null;
   if (id === 'modal-flag-tenant') flagTenantTarget = null;
   syncBodyScroll();
@@ -736,6 +866,199 @@ function hideAuthError() {
   box.classList.add('hidden');
 }
 
+function formatClerkError(err) {
+  const first = err?.errors?.[0];
+  const code = String(first?.code || '').toLowerCase();
+  if (code === 'form_identifier_exists') {
+    return 'An account with this email already exists. Please switch to Sign In.';
+  }
+  if (code === 'form_password_pwned') {
+    return 'This password has appeared in a known data breach. Please choose a stronger password.';
+  }
+  if (code === 'form_code_incorrect') {
+    return 'That verification code is incorrect. Please check your email and try again.';
+  }
+  if (code === 'verification_expired') {
+    return 'That verification code expired. Click "Resend Code" to get a new one.';
+  }
+  if (code === 'form_password_incorrect') {
+    return 'Incorrect password. Please try again.';
+  }
+  if (code === 'form_identifier_not_found') {
+    return 'No account found with this email. Please switch to Create Account first.';
+  }
+  return first?.longMessage || first?.message || err?.message || 'Authentication failed. Please try again.';
+}
+
+function showVerifyStep(meta) {
+  pendingClerkVerify = meta;
+  const authForm = document.getElementById('auth-form');
+  const tabs = document.querySelector('#modal-login .auth-tabs');
+  const verifyForm = document.getElementById('auth-verify-form');
+  const noticeEl = document.getElementById('verify-notice-text');
+  const codeInput = document.getElementById('verify-code');
+  const errBox = document.getElementById('verify-error');
+  const titleEl = document.getElementById('auth-modal-title');
+  const submitBtn = document.getElementById('verify-submit-btn');
+
+  if (authForm) authForm.classList.add('hidden');
+  if (tabs) tabs.classList.add('hidden');
+  if (verifyForm) verifyForm.classList.remove('hidden');
+  if (errBox) {
+    errBox.textContent = '';
+    errBox.classList.add('hidden');
+  }
+  if (codeInput) codeInput.value = '';
+  if (titleEl) titleEl.textContent = 'Confirm Email Address';
+  if (noticeEl) {
+    noticeEl.textContent = `We sent a verification code to ${meta.email}. Enter it below to confirm your account.`;
+  }
+  if (submitBtn) {
+    submitBtn.textContent = meta.mode === 'signup' ? `Verify & Create ${displayRoleLabel(meta.role)} Account` : 'Verify & Sign In';
+  }
+  setTimeout(() => codeInput?.focus(), 40);
+}
+
+function hideVerifyStep() {
+  const authForm = document.getElementById('auth-form');
+  const tabs = document.querySelector('#modal-login .auth-tabs');
+  const verifyForm = document.getElementById('auth-verify-form');
+  const errBox = document.getElementById('verify-error');
+  if (verifyForm) verifyForm.classList.add('hidden');
+  if (authForm) authForm.classList.remove('hidden');
+  if (tabs) tabs.classList.remove('hidden');
+  if (errBox) {
+    errBox.textContent = '';
+    errBox.classList.add('hidden');
+  }
+  updateAuthModalLabels();
+}
+
+function showVerifyError(msg) {
+  const box = document.getElementById('verify-error');
+  if (!box) return;
+  box.textContent = msg;
+  box.classList.remove('hidden');
+}
+
+async function finishAuthenticatedFlow(expectedRole) {
+  await hydrateFromSupabase();
+  if (lastProfileSyncError) {
+    showAuthError(lastProfileSyncError);
+    hideVerifyStep();
+    return false;
+  }
+  if (!currentUser) {
+    showAuthError('Could not load account profile. Please ensure Clerk Third-Party Auth is enabled in Supabase and supabase/switch_to_clerk_auth.sql has been run.');
+    hideVerifyStep();
+    return false;
+  }
+  if (currentUser.role !== expectedRole) {
+    const expected = displayRoleLabel(currentUser.role);
+    if (isClerkConfigured && clerkInstance) {
+      await clerkInstance.signOut();
+    } else if (supa) {
+      await supa.auth.signOut();
+    }
+    currentUser = null;
+    hideVerifyStep();
+    showAuthError(`This email is registered as ${expected === 'Owner' ? 'an Owner' : 'a Tenant'}. Please use the ${expected === 'Owner' ? 'Owners' : 'Tenants'} tab to sign in.`);
+    return false;
+  }
+
+  pendingClerkVerify = null;
+  hideAuthError();
+  hideVerifyStep();
+  document.getElementById('auth-form').reset();
+  const targetProperty = pendingPropertyId;
+  pendingPropertyId = null;
+
+  closeModal('modal-login');
+  renderAuthNav();
+  renderEmailLogs();
+  showToast(`Signed in as ${displayRoleLabel(currentUser.role)} (${currentUser.email})`, 'success');
+
+  if (currentUser.role === 'landlord') {
+    switchMode('landlord');
+    syncLandlordFormEmail();
+  } else {
+    switchMode('tenant');
+    if (targetProperty) openPropertyDetail(targetProperty);
+  }
+  return true;
+}
+
+async function handleVerifySubmit(e) {
+  e.preventDefault();
+  if (!pendingClerkVerify || !isClerkConfigured) return;
+  const code = document.getElementById('verify-code').value.trim();
+  const submitBtn = document.getElementById('verify-submit-btn');
+  const errBox = document.getElementById('verify-error');
+  if (errBox) errBox.classList.add('hidden');
+
+  if (code.length < 4) {
+    showVerifyError('Please enter the verification code sent to your email.');
+    return;
+  }
+
+  submitBtn.disabled = true;
+  try {
+    const clerk = await ensureClerkLoaded();
+    if (!clerk) {
+      showVerifyError('Authentication service is still loading. Please try again.');
+      return;
+    }
+
+    if (pendingClerkVerify.mode === 'signup') {
+      const attempt = await clerk.client.signUp.attemptEmailAddressVerification({ code });
+      if (attempt.status === 'complete' && attempt.createdSessionId) {
+        await clerk.setActive({ session: attempt.createdSessionId });
+        await finishAuthenticatedFlow(pendingClerkVerify.role);
+        return;
+      }
+      showVerifyError('Verification is not complete yet. Please check your code and try again.');
+    } else {
+      const attempt = await clerk.client.signIn.attemptSecondFactor({
+        strategy: 'email_code',
+        code,
+      });
+      if (attempt.status === 'complete' && attempt.createdSessionId) {
+        await clerk.setActive({ session: attempt.createdSessionId });
+        await finishAuthenticatedFlow(pendingClerkVerify.role);
+        return;
+      }
+      showVerifyError('Sign-in verification is not complete yet. Please try again.');
+    }
+  } catch (err) {
+    showVerifyError(formatClerkError(err));
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+async function handleResendVerifyCode() {
+  if (!pendingClerkVerify || !isClerkConfigured) return;
+  const resendBtn = document.getElementById('btn-resend-verify');
+  if (resendBtn) resendBtn.disabled = true;
+  try {
+    const clerk = await ensureClerkLoaded();
+    if (!clerk) return;
+    if (pendingClerkVerify.mode === 'signup') {
+      await clerk.client.signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
+    } else {
+      await clerk.client.signIn.prepareSecondFactor({
+        strategy: 'email_code',
+        emailAddressId: pendingClerkVerify.emailAddressId,
+      });
+    }
+    showToast('Verification code resent to your email.', 'success');
+  } catch (err) {
+    showVerifyError(formatClerkError(err));
+  } finally {
+    if (resendBtn) resendBtn.disabled = false;
+  }
+}
+
 async function handleAuthSubmit(e) {
   e.preventDefault();
   const submitBtn = document.getElementById('auth-submit-btn');
@@ -771,9 +1094,92 @@ async function handleAuthSubmit(e) {
 
   submitBtn.disabled = true;
   try {
-    if (supa) {
+    if (supa && isClerkConfigured) {
+      const clerk = await ensureClerkLoaded();
+      if (!clerk) {
+        showAuthError('Authentication service could not load. Please refresh the page and try again.');
+        return;
+      }
+
       if (authTab === 'signup') {
-        // Pre-check privacy-preserving blocklist & duplicates via RPC (server trigger also enforces this)
+        // Pre-check privacy-preserving blocklist & duplicates via RPC BEFORE creating Clerk user
+        try {
+          const { data: checkRows, error: checkErr } = await supa.rpc('check_registration_allowed', {
+            p_email: email,
+            p_phone: normalizedPhone,
+          });
+          if (!checkErr && Array.isArray(checkRows) && checkRows[0] && checkRows[0].allowed === false) {
+            showAuthError(checkRows[0].reason || 'This email or mobile number cannot be used to create an account.');
+            return;
+          }
+        } catch {
+          // Proceed; server trigger also enforces blocklist once migration is run
+        }
+
+        try {
+          const signUpRes = await clerk.client.signUp.create({
+            emailAddress: email,
+            password,
+            unsafeMetadata: {
+              full_name: name,
+              phone: normalizedPhone,
+              role,
+            },
+          });
+
+          if (signUpRes.status === 'complete' && signUpRes.createdSessionId) {
+            pendingClerkVerify = { mode: 'signup', email, name, phone: normalizedPhone, role };
+            await clerk.setActive({ session: signUpRes.createdSessionId });
+            await finishAuthenticatedFlow(role);
+            return;
+          }
+
+          await clerk.client.signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
+          showVerifyStep({ mode: 'signup', email, name, phone: normalizedPhone, role });
+          return;
+        } catch (err) {
+          showAuthError(formatClerkError(err));
+          return;
+        }
+      } else {
+        try {
+          const signInRes = await clerk.client.signIn.create({
+            identifier: email,
+            password,
+          });
+
+          if (signInRes.status === 'complete' && signInRes.createdSessionId) {
+            await clerk.setActive({ session: signInRes.createdSessionId });
+            await finishAuthenticatedFlow(role);
+            return;
+          }
+
+          if (signInRes.status === 'needs_second_factor' || signInRes.status === 'needs_client_trust') {
+            const emailFactor = (signInRes.supportedSecondFactors || []).find((f) => f.strategy === 'email_code');
+            if (emailFactor) {
+              await clerk.client.signIn.prepareSecondFactor({
+                strategy: 'email_code',
+                emailAddressId: emailFactor.emailAddressId,
+              });
+              showVerifyStep({
+                mode: 'signin',
+                email,
+                role,
+                emailAddressId: emailFactor.emailAddressId,
+              });
+              return;
+            }
+          }
+
+          showAuthError('Additional verification is required to sign in. Please check your Clerk authentication settings.');
+          return;
+        } catch (err) {
+          showAuthError(formatClerkError(err));
+          return;
+        }
+      }
+    } else if (supa) {
+      if (authTab === 'signup') {
         try {
           const { data: checkRows, error: checkErr } = await supa.rpc('check_registration_allowed', {
             p_email: email,
@@ -821,20 +1227,10 @@ async function handleAuthSubmit(e) {
         }
       }
 
-      await hydrateFromSupabase();
-      if (!currentUser) {
-        showAuthError('Could not load account profile. Ensure supabase/schema.sql was run.');
-        return;
-      }
-      if (currentUser.role !== role) {
-        const expected = displayRoleLabel(currentUser.role);
-        await supa.auth.signOut();
-        currentUser = null;
-        showAuthError(`This email is registered as ${expected === 'Owner' ? 'an Owner' : 'a Tenant'}. Please use the ${expected === 'Owner' ? 'Owners' : 'Tenants'} tab to sign in.`);
-        return;
-      }
+      await finishAuthenticatedFlow(role);
+      return;
     } else {
-      // Clean empty local storage fallback (until Supabase is connected)
+      // Clean empty local storage fallback
       const passwordHash = await hashPassword(password);
       if (authTab === 'signup') {
         const emailHash = await hashIdentifier(email);
@@ -914,7 +1310,13 @@ async function handleAuthSubmit(e) {
 
 async function handleLogout() {
   if (supa) {
-    await supa.auth.signOut();
+    if (isClerkConfigured && clerkInstance) {
+      try {
+        await clerkInstance.signOut();
+      } catch {}
+    } else {
+      await supa.auth.signOut();
+    }
     requests = [];
     emailLogs = [];
     contactsByProperty = {};
@@ -924,6 +1326,8 @@ async function handleLogout() {
   }
   currentUser = null;
   pendingPropertyId = null;
+  pendingClerkVerify = null;
+  lastProfileSyncError = '';
   selectedPropertyId = null;
   flagPropertyId = null;
   flagTenantTarget = null;
@@ -2770,6 +3174,12 @@ function bindEvents() {
   document.getElementById('auth-tab-signup')?.addEventListener('click', () => switchAuthTab('signup'));
   document.getElementById('btn-toggle-pw')?.addEventListener('click', togglePasswordVisibility);
   document.getElementById('auth-form')?.addEventListener('submit', handleAuthSubmit);
+  document.getElementById('auth-verify-form')?.addEventListener('submit', handleVerifySubmit);
+  document.getElementById('btn-verify-back')?.addEventListener('click', () => {
+    pendingClerkVerify = null;
+    hideVerifyStep();
+  });
+  document.getElementById('btn-resend-verify')?.addEventListener('click', handleResendVerifyCode);
 
   document.getElementById('btn-role-switch-logout')?.addEventListener('click', async () => {
     const targetRole = pendingSwitchRole || (currentUser?.role === 'tenant' ? 'landlord' : 'tenant');
