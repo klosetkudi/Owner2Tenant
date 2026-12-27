@@ -54,6 +54,29 @@ let clerkInstance = null;
 let clerkInitPromise = null;
 let pendingClerkVerify = null;
 let lastProfileSyncError = '';
+let clerkMinPasswordLength = 6;
+let clerkFallbackActive = false;
+let clerkListenerAttached = false;
+
+function splitFullName(fullName) {
+  const parts = String(fullName || '').trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return {};
+  if (parts.length === 1) return { firstName: parts[0] };
+  return { firstName: parts[0], lastName: parts.slice(1).join(' ') };
+}
+
+function syncClerkPasswordHint(clerk) {
+  const envMin = Number(
+    clerk?.__internal_environment?.userSettings?.passwordSettings?.minLength ||
+    clerk?.__unstable__environment?.userSettings?.passwordSettings?.minLength ||
+    0
+  );
+  if (envMin > 0) {
+    clerkMinPasswordLength = envMin;
+    const hint = document.getElementById('pw-min-hint');
+    if (hint) hint.textContent = `(min ${envMin} chars)`;
+  }
+}
 
 function ensureClerkLoaded() {
   if (!isClerkConfigured) return Promise.resolve(null);
@@ -69,6 +92,17 @@ function ensureClerkLoaded() {
             await window.Clerk.load();
           }
           clerkInstance = window.Clerk;
+          syncClerkPasswordHint(clerkInstance);
+          if (!clerkListenerAttached && typeof clerkInstance.addListener === 'function') {
+            clerkListenerAttached = true;
+            clerkInstance.addListener(({ session }) => {
+              if (clerkFallbackActive && session && !currentUser) {
+                clerkFallbackActive = false;
+                const role = pendingClerkVerify?.role || authContextRole || 'tenant';
+                finishAuthenticatedFlow(role);
+              }
+            });
+          }
           resolve(clerkInstance);
         } catch (err) {
           console.error('Clerk load failed:', err);
@@ -875,11 +909,20 @@ function formatClerkError(err) {
   if (code === 'form_password_pwned') {
     return 'This password has appeared in a known data breach. Please choose a stronger password.';
   }
+  if (code === 'form_password_length_too_short') {
+    return first?.longMessage || `Password must be at least ${clerkMinPasswordLength} characters long.`;
+  }
   if (code === 'form_code_incorrect') {
     return 'That verification code is incorrect. Please check your email and try again.';
   }
   if (code === 'verification_expired') {
     return 'That verification code expired. Click "Resend Code" to get a new one.';
+  }
+  if (code === 'verification_already_verified') {
+    return 'Your email is already verified. Click "Verify Email & Continue" again or switch to Sign In.';
+  }
+  if (code === 'too_many_requests') {
+    return 'Too many attempts right now. Please wait a minute and try again.';
   }
   if (code === 'form_password_incorrect') {
     return 'Incorrect password. Please try again.';
@@ -888,6 +931,47 @@ function formatClerkError(err) {
     return 'No account found with this email. Please switch to Create Account first.';
   }
   return first?.longMessage || first?.message || err?.message || 'Authentication failed. Please try again.';
+}
+
+function getClerkSessionId(resource, clerk) {
+  return (
+    resource?.createdSessionId ||
+    clerk?.client?.signUp?.createdSessionId ||
+    clerk?.client?.signIn?.createdSessionId ||
+    clerk?.client?.lastActiveSessionId ||
+    clerk?.client?.sessions?.[0]?.id ||
+    null
+  );
+}
+
+function showClerkSecurityFallback(show) {
+  const btn = document.getElementById('btn-verify-clerk-ui');
+  if (btn) btn.classList.toggle('hidden', !show);
+}
+
+function openClerkFallbackUI() {
+  if (!clerkInstance || typeof clerkInstance.openSignUp !== 'function') return;
+  const meta = pendingClerkVerify || {
+    email: normalizeEmail(document.getElementById('login-email')?.value || ''),
+    name: document.getElementById('login-name')?.value.trim() || '',
+    phone: normalizePhone(document.getElementById('login-phone')?.value || ''),
+    role: authContextRole,
+  };
+  const { firstName, lastName } = splitFullName(meta.name);
+  clerkFallbackActive = true;
+  closeModal('modal-login');
+  clerkInstance.openSignUp({
+    initialValues: {
+      emailAddress: meta.email || undefined,
+      firstName,
+      lastName,
+    },
+    unsafeMetadata: {
+      full_name: meta.name,
+      phone: meta.phone,
+      role: meta.role,
+    },
+  });
 }
 
 function showVerifyStep(meta) {
@@ -904,6 +988,7 @@ function showVerifyStep(meta) {
   if (authForm) authForm.classList.add('hidden');
   if (tabs) tabs.classList.add('hidden');
   if (verifyForm) verifyForm.classList.remove('hidden');
+  showClerkSecurityFallback(false);
   if (errBox) {
     errBox.textContent = '';
     errBox.classList.add('hidden');
@@ -927,6 +1012,7 @@ function hideVerifyStep() {
   if (verifyForm) verifyForm.classList.add('hidden');
   if (authForm) authForm.classList.remove('hidden');
   if (tabs) tabs.classList.remove('hidden');
+  showClerkSecurityFallback(false);
   if (errBox) {
     errBox.textContent = '';
     errBox.classList.add('hidden');
@@ -967,6 +1053,7 @@ async function finishAuthenticatedFlow(expectedRole) {
   }
 
   pendingClerkVerify = null;
+  clerkFallbackActive = false;
   hideAuthError();
   hideVerifyStep();
   document.getElementById('auth-form').reset();
@@ -988,16 +1075,71 @@ async function finishAuthenticatedFlow(expectedRole) {
   return true;
 }
 
+async function finalizeSignUpResource(signUpObj, clerk, meta) {
+  let current = signUpObj;
+
+  // Auto-populate any missing fields Clerk asks for after email verification
+  if (current?.status === 'missing_requirements' && Array.isArray(current.missingFields) && current.missingFields.length > 0) {
+    const patch = {};
+    const { firstName, lastName } = splitFullName(meta.name);
+    if (current.missingFields.includes('first_name') && firstName) patch.firstName = firstName;
+    if (current.missingFields.includes('last_name') && lastName) patch.lastName = lastName;
+    if (current.missingFields.includes('password') && meta.password) patch.password = meta.password;
+    if (Object.keys(patch).length > 0 && typeof current.update === 'function') {
+      current = await current.update(patch);
+    }
+  }
+
+  if (current?.status === 'complete') {
+    const sessionId = getClerkSessionId(current, clerk);
+    if (sessionId) {
+      await clerk.setActive({ session: sessionId });
+    }
+    if (sessionId || clerk.session) {
+      await finishAuthenticatedFlow(meta.role);
+      return true;
+    }
+  }
+
+  if (current?.status === 'needs_protect_check' || current?.protectCheck) {
+    showClerkSecurityFallback(true);
+    showVerifyError('An additional security check is required to finish creating your account. Click "Complete Security Check" below.');
+    return false;
+  }
+
+  const missing = Array.isArray(current?.missingFields) && current.missingFields.length > 0
+    ? `Missing: ${current.missingFields.join(', ')}. `
+    : '';
+  const unverified = Array.isArray(current?.unverifiedFields) && current.unverifiedFields.length > 0
+    ? `Unverified: ${current.unverifiedFields.join(', ')}. `
+    : '';
+  const emailStatus = current?.verifications?.emailAddress?.status || 'unknown';
+  console.warn('Clerk signup incomplete:', {
+    status: current?.status,
+    missingFields: current?.missingFields,
+    unverifiedFields: current?.unverifiedFields,
+    emailStatus,
+    hasSessionId: Boolean(current?.createdSessionId),
+  });
+  showClerkSecurityFallback(true);
+  showVerifyError(
+    `Verification not complete (status: ${current?.status || 'unknown'}, email: ${emailStatus}). ${missing}${unverified}You can also click "Complete Security Check" below.`
+  );
+  return false;
+}
+
 async function handleVerifySubmit(e) {
   e.preventDefault();
   if (!pendingClerkVerify || !isClerkConfigured) return;
-  const code = document.getElementById('verify-code').value.trim();
+  const rawCode = document.getElementById('verify-code').value;
+  const code = rawCode.replace(/\D/g, '');
   const submitBtn = document.getElementById('verify-submit-btn');
   const errBox = document.getElementById('verify-error');
   if (errBox) errBox.classList.add('hidden');
+  showClerkSecurityFallback(false);
 
   if (code.length < 4) {
-    showVerifyError('Please enter the verification code sent to your email.');
+    showVerifyError('Please enter the 6-digit verification code sent to your email.');
     return;
   }
 
@@ -1010,24 +1152,37 @@ async function handleVerifySubmit(e) {
     }
 
     if (pendingClerkVerify.mode === 'signup') {
-      const attempt = await clerk.client.signUp.attemptEmailAddressVerification({ code });
-      if (attempt.status === 'complete' && attempt.createdSessionId) {
-        await clerk.setActive({ session: attempt.createdSessionId });
-        await finishAuthenticatedFlow(pendingClerkVerify.role);
-        return;
+      let attempt;
+      try {
+        attempt = await clerk.client.signUp.attemptEmailAddressVerification({ code });
+      } catch (err) {
+        const errCode = String(err?.errors?.[0]?.code || '').toLowerCase();
+        if (errCode === 'verification_already_verified') {
+          attempt = clerk.client.signUp;
+        } else {
+          throw err;
+        }
       }
-      showVerifyError('Verification is not complete yet. Please check your code and try again.');
+      await finalizeSignUpResource(attempt, clerk, pendingClerkVerify);
     } else {
       const attempt = await clerk.client.signIn.attemptSecondFactor({
         strategy: 'email_code',
         code,
       });
-      if (attempt.status === 'complete' && attempt.createdSessionId) {
-        await clerk.setActive({ session: attempt.createdSessionId });
-        await finishAuthenticatedFlow(pendingClerkVerify.role);
+      if (attempt.status === 'complete') {
+        const sessionId = getClerkSessionId(attempt, clerk);
+        if (sessionId) await clerk.setActive({ session: sessionId });
+        if (sessionId || clerk.session) {
+          await finishAuthenticatedFlow(pendingClerkVerify.role);
+          return;
+        }
+      }
+      if (attempt.status === 'needs_protect_check' || attempt.protectCheck) {
+        showClerkSecurityFallback(true);
+        showVerifyError('Additional security verification is required. Click "Complete Security Check" below.');
         return;
       }
-      showVerifyError('Sign-in verification is not complete yet. Please try again.');
+      showVerifyError(`Sign-in verification incomplete (status: ${attempt.status || 'unknown'}). Please try again.`);
     }
   } catch (err) {
     showVerifyError(formatClerkError(err));
@@ -1044,7 +1199,16 @@ async function handleResendVerifyCode() {
     const clerk = await ensureClerkLoaded();
     if (!clerk) return;
     if (pendingClerkVerify.mode === 'signup') {
-      await clerk.client.signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
+      try {
+        await clerk.client.signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
+      } catch (err) {
+        const errCode = String(err?.errors?.[0]?.code || '').toLowerCase();
+        if (errCode === 'verification_already_verified') {
+          await finalizeSignUpResource(clerk.client.signUp, clerk, pendingClerkVerify);
+          return;
+        }
+        throw err;
+      }
     } else {
       await clerk.client.signIn.prepareSecondFactor({
         strategy: 'email_code',
@@ -1077,8 +1241,9 @@ async function handleAuthSubmit(e) {
     showAuthError('Please enter a valid email address (e.g., name@gmail.com).');
     return;
   }
-  if (password.length < 6) {
-    showAuthError('Password must be at least 6 characters long.');
+  const minPw = authTab === 'signup' && isClerkConfigured ? clerkMinPasswordLength : 6;
+  if (password.length < minPw) {
+    showAuthError(`Password must be at least ${minPw} characters long.`);
     return;
   }
   if (authTab === 'signup') {
@@ -1117,7 +1282,8 @@ async function handleAuthSubmit(e) {
         }
 
         try {
-          const signUpRes = await clerk.client.signUp.create({
+          const { firstName, lastName } = splitFullName(name);
+          const signUpPayload = {
             emailAddress: email,
             password,
             unsafeMetadata: {
@@ -1125,17 +1291,30 @@ async function handleAuthSubmit(e) {
               phone: normalizedPhone,
               role,
             },
-          });
+          };
+          if (firstName) signUpPayload.firstName = firstName;
+          if (lastName) signUpPayload.lastName = lastName;
 
-          if (signUpRes.status === 'complete' && signUpRes.createdSessionId) {
+          const signUpRes = await clerk.client.signUp.create(signUpPayload);
+
+          if (signUpRes.status === 'complete') {
             pendingClerkVerify = { mode: 'signup', email, name, phone: normalizedPhone, role };
-            await clerk.setActive({ session: signUpRes.createdSessionId });
+            const sessionId = getClerkSessionId(signUpRes, clerk);
+            if (sessionId) await clerk.setActive({ session: sessionId });
             await finishAuthenticatedFlow(role);
             return;
           }
 
+          if (signUpRes.status === 'needs_protect_check' || signUpRes.protectCheck) {
+            pendingClerkVerify = { mode: 'signup', email, name, phone: normalizedPhone, role, password };
+            showVerifyStep(pendingClerkVerify);
+            showClerkSecurityFallback(true);
+            showVerifyError('An additional security check is required. Click "Complete Security Check" below.');
+            return;
+          }
+
           await clerk.client.signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
-          showVerifyStep({ mode: 'signup', email, name, phone: normalizedPhone, role });
+          showVerifyStep({ mode: 'signup', email, name, phone: normalizedPhone, role, password });
           return;
         } catch (err) {
           showAuthError(formatClerkError(err));
@@ -1148,8 +1327,9 @@ async function handleAuthSubmit(e) {
             password,
           });
 
-          if (signInRes.status === 'complete' && signInRes.createdSessionId) {
-            await clerk.setActive({ session: signInRes.createdSessionId });
+          if (signInRes.status === 'complete') {
+            const sessionId = getClerkSessionId(signInRes, clerk);
+            if (sessionId) await clerk.setActive({ session: sessionId });
             await finishAuthenticatedFlow(role);
             return;
           }
@@ -1171,7 +1351,12 @@ async function handleAuthSubmit(e) {
             }
           }
 
-          showAuthError('Additional verification is required to sign in. Please check your Clerk authentication settings.');
+          if (signInRes.status === 'needs_protect_check' || signInRes.protectCheck) {
+            showAuthError('Security check required to sign in. Please refresh and try again.');
+            return;
+          }
+
+          showAuthError(`Additional verification is required to sign in (status: ${signInRes.status || 'unknown'}).`);
           return;
         } catch (err) {
           showAuthError(formatClerkError(err));
@@ -3179,6 +3364,7 @@ function bindEvents() {
     pendingClerkVerify = null;
     hideVerifyStep();
   });
+  document.getElementById('btn-verify-clerk-ui')?.addEventListener('click', openClerkFallbackUI);
   document.getElementById('btn-resend-verify')?.addEventListener('click', handleResendVerifyCode);
 
   document.getElementById('btn-role-switch-logout')?.addEventListener('click', async () => {

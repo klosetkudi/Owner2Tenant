@@ -640,7 +640,7 @@
           </div>
 
           <div>
-            <label for="login-password" class="field-label">Password * <span class="field-hint">(min 6 chars)</span></label>
+            <label for="login-password" class="field-label">Password * <span id="pw-min-hint" class="field-hint">(min 6 chars)</span></label>
             <div class="pw-wrap">
               <input required id="login-password" type="password" autocomplete="current-password" class="field-control" placeholder="Enter your password" />
               <button type="button" id="btn-toggle-pw" class="pw-toggle" aria-label="Show password">
@@ -677,11 +677,15 @@
 
           <div>
             <label for="verify-code" class="field-label">Email Verification Code *</label>
-            <input required id="verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="10" class="field-control" placeholder="Enter 6-digit code" />
+            <input required id="verify-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" class="field-control" placeholder="Enter 6-digit code" />
           </div>
 
           <button type="submit" id="verify-submit-btn" class="btn btn-primary btn-block">
             Verify Email &amp; Continue
+          </button>
+
+          <button type="button" id="btn-verify-clerk-ui" class="btn btn-outline btn-block hidden">
+            Complete Security Check
           </button>
 
           <div class="flex-row" style="justify-content:space-between;">
