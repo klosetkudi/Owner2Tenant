@@ -2860,3 +2860,84 @@ main {
 .footer-contact-link:hover {
   text-decoration: underline;
 }
+
+.load-more-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 28px;
+}
+
+.load-more-meta {
+  font-size: 0.8125rem;
+  color: var(--ink-muted);
+  margin: 0;
+}
+
+.legal-copy {
+  font-size: 0.875rem;
+  line-height: 1.65;
+  color: var(--ink-secondary);
+}
+
+.legal-copy h4 {
+  margin: 18px 0 6px;
+  font-size: 0.9375rem;
+  font-weight: 800;
+  color: var(--ink-primary);
+}
+
+.legal-copy h4:first-child {
+  margin-top: 0;
+}
+
+.legal-copy p,
+.legal-copy ul {
+  margin: 0 0 10px;
+}
+
+.legal-copy ul {
+  padding-left: 18px;
+}
+
+.legal-copy li {
+  margin-bottom: 4px;
+}
+
+.danger-account-box {
+  margin: 12px 24px 20px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-bg);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.danger-account-copy {
+  font-size: 0.75rem;
+  color: var(--danger-ink);
+  line-height: 1.45;
+  max-width: 340px;
+}
+
+.danger-account-copy strong {
+  display: block;
+  font-size: 0.8125rem;
+  margin-bottom: 2px;
+}
+
+.btn-danger-solid {
+  background: #dc2626;
+  color: #ffffff;
+  border: 1px solid #dc2626;
+}
+
+.btn-danger-solid:hover:not(:disabled) {
+  background: #b91c1c;
+  border-color: #b91c1c;
+}

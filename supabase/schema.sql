@@ -1,6 +1,8 @@
 -- ============================================================================
--- Owner2Tenant — Production Supabase Schema (PostgreSQL + Row Level Security)
--- Safe to re-run (idempotent). Run inside Supabase Dashboard -> SQL Editor.
+-- ⚠️ LEGACY SCHEMA — Supabase Auth (UUID) ONLY.
+-- DO NOT run this file if you are using Clerk authentication!
+-- For Clerk + Supabase Third-Party Auth, use supabase/switch_to_clerk_auth.sql
+-- (fresh setup) or supabase/patch_security_hardening.sql (existing Clerk DB).
 -- ============================================================================
 
 -- 1. User Profiles (one locked role per account: 'tenant' or 'landlord')
