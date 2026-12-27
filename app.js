@@ -347,16 +347,9 @@ async function hydrateFromSupabase() {
 }
 
 function updateBackendStatusBanner() {
-  const el = document.getElementById('backend-status-text');
   const clearBtn = document.getElementById('footer-reset-demo-btn');
-  if (!el) return;
-  if (supa) {
-    el.innerHTML = 'Connected to <strong>Supabase</strong> (Auth, Postgres RLS &amp; Storage active). Only real landlord listings appear here.';
-    clearBtn?.classList.add('hidden');
-  } else {
-    el.innerHTML = 'Supabase is not connected yet — currently running empty in local browser storage. Add your project URL and anon key in <code>supabase-config.js</code> after running <code>supabase/schema.sql</code>.';
-    clearBtn?.classList.remove('hidden');
-  }
+  if (!clearBtn) return;
+  clearBtn.classList.toggle('hidden', Boolean(supa));
 }
 
 // ==========================================================================
@@ -634,7 +627,12 @@ async function handleAuthSubmit(e) {
           options: { data: { full_name: name, role } },
         });
         if (error) {
-          showAuthError(error.message);
+          const msg = String(error.message || '').toLowerCase();
+          if (error.status === 429 || error.code === 'over_email_send_rate_limit' || msg.includes('rate limit')) {
+            showAuthError('Too many confirmation emails were sent right now. Please wait a little while and try signing up again.');
+          } else {
+            showAuthError(error.message);
+          }
           return;
         }
         if (!data.session) {
@@ -1134,7 +1132,7 @@ function openPropertyDetail(id) {
         ${p.status === 'Occupied' ? `<span class="status-badge declined">Occupied</span>` : ''}
       </div>
       <h2 class="detail-title">${escapeHtml(p.title)}</h2>
-      <p class="detail-sub">${escapeHtml(p.locality)}, Mumbai — ${escapeHtml(p.pincode)} · Available: <strong style="color:var(--ink);">${escapeHtml(p.availableFrom)}</strong></p>
+      <p class="detail-sub">${escapeHtml(p.locality)} — ${escapeHtml(p.pincode)} · Available: <strong style="color:var(--ink);">${escapeHtml(p.availableFrom)}</strong></p>
     </div>
 
     <div class="detail-photo ${safePhoto ? '' : 'is-broken'}">
@@ -1675,7 +1673,7 @@ function handlePhotoFileChange(e) {
   uploadedPhotoFile = null;
   uploadedPhotoDataUrl = '';
   if (!file) {
-    statusEl.textContent = 'Max 2 MB (JPG, PNG, or WebP). Uploaded to Supabase Storage when connected.';
+    statusEl.textContent = 'Max 2 MB (JPG, PNG, or WebP).';
     return;
   }
   if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
@@ -1726,7 +1724,7 @@ async function handlePublishProperty(e) {
     return;
   }
   if (!/^[0-9]{6}$/.test(pincode)) {
-    errBox.textContent = 'Enter a valid 6-digit Mumbai pincode (e.g., 400064).';
+    errBox.textContent = 'Enter a valid 6-digit pincode.';
     errBox.classList.remove('hidden');
     return;
   }
@@ -1868,7 +1866,7 @@ async function handlePublishProperty(e) {
     uploadedPhotoFile = null;
     uploadedPhotoDataUrl = '';
     document.getElementById('list-property-form').reset();
-    document.getElementById('lp-photo-status').textContent = 'Max 2 MB (JPG, PNG, or WebP). Uploaded to Supabase Storage when connected.';
+    document.getElementById('lp-photo-status').textContent = 'Max 2 MB (JPG, PNG, or WebP).';
     syncLandlordFormEmail();
     updateBadges();
     renderLandlordListings();
