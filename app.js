@@ -66,7 +66,7 @@ let clerkInstance = null;
 let clerkInitPromise = null;
 let pendingClerkVerify = null;
 let lastProfileSyncError = '';
-let clerkMinPasswordLength = 6;
+let clerkMinPasswordLength = 8;
 let clerkFallbackActive = false;
 let clerkListenerAttached = false;
 
@@ -1433,7 +1433,7 @@ async function handleAuthSubmit(e) {
     showAuthError('Please enter a valid email address (e.g., name@gmail.com).');
     return;
   }
-  const minPw = authTab === 'signup' && isClerkConfigured ? clerkMinPasswordLength : 6;
+  const minPw = authTab === 'signup' && isClerkConfigured ? clerkMinPasswordLength : 8;
   if (password.length < minPw) {
     showAuthError(`Password must be at least ${minPw} characters long.`);
     return;

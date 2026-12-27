@@ -323,7 +323,6 @@
       <div class="container">
         <div class="landlord-banner">
           <div>
-            <p class="banner-eyebrow">Owner Command Center · ₹0 Commission</p>
             <h2>Manage your flats &amp; tenant requests</h2>
             <p>
               You only see your own properties and incoming Visit Requests. Accept a serious tenant before revealing your email and phone number.
@@ -582,7 +581,7 @@
           <ul class="footer-links">
             <li><button type="button" class="footer-link-btn" id="footer-tenant-btn">Browse Direct-Owner Homes</button></li>
             <li><button type="button" class="footer-link-btn" id="footer-landlord-btn">List Your Flat Free (Owners)</button></li>
-            <li><button type="button" class="footer-link-btn" id="footer-privacy-btn">Privacy Policy (DPDP Act)</button></li>
+            <li><button type="button" class="footer-link-btn" id="footer-privacy-btn">Privacy Policy</button></li>
             <li><button type="button" class="footer-link-btn" id="footer-terms-btn">Terms &amp; Disclaimer</button></li>
             <li><button type="button" class="footer-link-btn hidden" id="footer-reset-demo-btn">Clear Local Browser Data</button></li>
           </ul>
@@ -649,7 +648,7 @@
           </div>
 
           <div>
-            <label for="login-password" class="field-label">Password * <span id="pw-min-hint" class="field-hint">(min 6 chars)</span></label>
+            <label for="login-password" class="field-label">Password * <span id="pw-min-hint" class="field-hint">(min 8 chars)</span></label>
             <div class="pw-wrap">
               <input required id="login-password" type="password" autocomplete="current-password" class="field-control" placeholder="Enter your password" />
               <button type="button" id="btn-toggle-pw" class="pw-toggle" aria-label="Show password">
@@ -959,13 +958,13 @@
     </div>
   </div>
 
-  <!-- ================= MODAL: PRIVACY POLICY (DPDP ACT DRAFT) ================= -->
+  <!-- ================= MODAL: PRIVACY POLICY ================= -->
   <div id="modal-privacy" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="privacy-modal-title">
     <div class="modal-dialog medium flex-col">
       <div class="modal-header">
         <div>
           <h3 id="privacy-modal-title">Privacy Policy</h3>
-          <p class="modal-subtitle">Summary of data collection &amp; rights (India DPDP Act 2023 draft)</p>
+          <p class="modal-subtitle">Summary of how Owner2Tenant collects, uses &amp; protects your data</p>
         </div>
         <button type="button" class="close-btn" data-close-modal="modal-privacy" aria-label="Close modal">✕</button>
       </div>
@@ -980,11 +979,8 @@
         <p>We process this data strictly with your consent when you sign up or submit a form to connect direct owners and tenants, keep owner phone numbers private until a request is accepted, and prevent broker spam or repeat banned accounts. We do not sell personal data.</p>
         <h4>3. Who Can See Your Contact Details</h4>
         <p>Owner phone numbers and email addresses are never shown publicly. They are shared only with a signed-in tenant after the owner explicitly accepts that tenant's visit request. Moderation flags are private and never reveal the reporter's identity to the other party.</p>
-        <h4>4. Third-Party Processors</h4>
-        <p>Authentication and email verification are handled by Clerk; database and photo storage are hosted on Supabase. Banned account identifiers are stored solely as one-way SHA-256 hashes.</p>
-        <h4>5. Data Retention, Correction &amp; Deletion</h4>
-        <p>You can delete your account and associated listings, contacts, visit requests, and notifications anytime from <strong>Notifications → Delete Account</strong> (unless an active moderation review is open). To withdraw consent, request a copy/correction of your data, or file a privacy grievance, email <a class="footer-contact-link" href="mailto:flatconnectio@gmail.com">flatconnectio@gmail.com</a>.</p>
-        <p style="font-size:0.75rem; color:var(--ink-muted); margin-top:14px;"><em>Note: This is an operational draft policy. Have a qualified legal advisor review compliance with India's Digital Personal Data Protection Act, 2023 and applicable rules before scaling publicly.</em></p>
+        <h4>4. Data Retention, Correction &amp; Deletion</h4>
+        <p>You can delete your account and associated listings, contacts, visit requests, and notifications anytime from <strong>Notifications → Delete Account</strong> (unless an active moderation review is open). Banned account identifiers are stored solely as one-way SHA-256 hashes. To withdraw consent, request a copy/correction of your data, or file a privacy grievance, email <a class="footer-contact-link" href="mailto:flatconnectio@gmail.com">flatconnectio@gmail.com</a>.</p>
       </div>
     </div>
   </div>
