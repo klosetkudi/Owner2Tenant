@@ -15,8 +15,11 @@
 -- in these tables will be cleared; the property-photos bucket is preserved).
 -- ============================================================================
 
--- 0. Drop old UUID-based triggers/tables in dependency order
+-- 0. Drop old UUID-based triggers, functions & tables in dependency order
 drop trigger if exists on_auth_user_created on auth.users;
+drop function if exists public.handle_new_user();
+drop function if exists public.get_tenant_flag_counts();
+drop function if exists public.get_property_flag_counts();
 drop table if exists public.tenant_flags cascade;
 drop table if exists public.listing_flags cascade;
 drop table if exists public.notifications cascade;
