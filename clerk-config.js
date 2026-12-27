@@ -7,6 +7,6 @@
    ========================================================================== */
 
 window.O2T_CLERK_CONFIG = {
-  publishableKey: 'pk_test_YWxsb3dlZC1ob3JuZXQtOTE1MC5jbGVyay5hY2NvdW50cy5kZXYk',
-  frontendApiUrl: 'https://allowed-hornet-9150.clerk.accounts.dev',
+  publishableKey: 'pk_live_Y2xlcmsub3duZXIydGVuYW50LmluJA',
+  frontendApiUrl: 'https://clerk.owner2tenant.in',
 };
