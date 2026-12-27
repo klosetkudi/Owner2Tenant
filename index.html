@@ -616,7 +616,7 @@
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0; margin-top:1px;" aria-hidden="true">
               <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
             </svg>
-            <span><strong>Email + Password only.</strong> Zero mobile OTP, zero broker spam calls, 100% free.</span>
+            <span><strong>Zero OTP, zero public numbers.</strong> Mobile number stays private and helps prevent spam &amp; banned re-signups.</span>
           </div>
 
           <div id="login-error" class="notice-box error hidden" role="alert"></div>
@@ -629,6 +629,11 @@
           <div>
             <label for="login-email" class="field-label">Proper Email Address *</label>
             <input required id="login-email" type="email" autocomplete="email" class="field-control" placeholder="rohan.deshmukh@gmail.com" />
+          </div>
+
+          <div id="auth-phone-group" class="hidden">
+            <label for="login-phone" class="field-label">Mobile Number * <span class="field-hint">(kept private, no OTP)</span></label>
+            <input id="login-phone" type="tel" autocomplete="tel" maxlength="16" inputmode="tel" class="field-control" placeholder="e.g., 98201 44510" />
           </div>
 
           <div>
@@ -815,7 +820,7 @@
       <div class="modal-body">
         <form id="flag-listing-form" class="space-y-md" novalidate>
           <div class="notice-box error" style="font-weight:500;">
-            <span>Help keep Owner2Tenant broker-free and up to date. Your identity is kept private. Listings flagged by more than 20 users are automatically removed.</span>
+            <span>Help keep Owner2Tenant broker-free and up to date. Your identity is kept private. If a listing is flagged by more than 20 unique tenants, the listing and owner account are removed and that email &amp; mobile number cannot register again.</span>
           </div>
 
           <div id="flag-error" class="notice-box error hidden" role="alert"></div>
@@ -872,7 +877,7 @@
       <div class="modal-body">
         <form id="flag-tenant-form" class="space-y-md" novalidate>
           <div class="notice-box error" style="font-weight:500;">
-            <span>Report suspicious, broker, or abusive tenant profiles privately. Profiles flagged by more than 20 landlords are automatically removed.</span>
+            <span>Report suspicious, broker, or abusive tenant profiles privately. If a tenant is flagged by more than 20 unique landlords, the account is removed and that email &amp; mobile number cannot register again.</span>
           </div>
 
           <div id="flag-tenant-error" class="notice-box error hidden" role="alert"></div>

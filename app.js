@@ -19,6 +19,7 @@ const KEYS = {
   FLAGS: 'o2t_flags_v3',
   TENANT_FLAGS: 'o2t_tenant_flags_v3',
   OCCUPIED_DRAFTS: 'o2t_occupied_drafts_v3',
+  BANNED: 'o2t_banned_v3',
 };
 
 const AUTO_REMOVE_FLAG_THRESHOLD = 20;
@@ -69,6 +70,25 @@ function escapeHtml(value) {
 
 function normalizeEmail(email) {
   return String(email ?? '').trim().toLowerCase();
+}
+
+function normalizePhone(phone) {
+  const digits = String(phone ?? '').replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(-10);
+  if (digits.length === 11 && digits.startsWith('0')) return digits.slice(-10);
+  return digits;
+}
+
+async function hashIdentifier(value) {
+  const str = String(value ?? '');
+  if (window.crypto && window.crypto.subtle && window.TextEncoder) {
+    const encoded = new TextEncoder().encode(str);
+    const buffer = await window.crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(buffer))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return hashPassword(str);
 }
 
 function sanitizePhotoUrl(rawUrl) {
@@ -170,6 +190,7 @@ let flagCountsByProperty = {};
 let tenantFlags = supa ? [] : loadLocal(KEYS.TENANT_FLAGS, []);
 let tenantFlagCountsById = {};
 let occupiedDraftsByOwner = loadLocal(KEYS.OCCUPIED_DRAFTS, {});
+let bannedIdentifiers = supa ? [] : loadLocal(KEYS.BANNED, []);
 
 let activeMode = 'tenant';
 let authTab = 'signin';
@@ -249,17 +270,30 @@ async function hydrateFromSupabase() {
   const sessionUser = sessionData?.session?.user || null;
 
   if (sessionUser) {
-    const { data: prof } = await supa
+    let prof = null;
+    const { data: profWithPhone, error: profErr } = await supa
       .from('profiles')
-      .select('id, full_name, email, role')
+      .select('id, full_name, email, phone, role')
       .eq('id', sessionUser.id)
       .maybeSingle();
+
+    if (profErr) {
+      const { data: profLegacy } = await supa
+        .from('profiles')
+        .select('id, full_name, email, role')
+        .eq('id', sessionUser.id)
+        .maybeSingle();
+      prof = profLegacy;
+    } else {
+      prof = profWithPhone;
+    }
 
     if (prof) {
       currentUser = {
         id: prof.id,
         name: prof.full_name,
         email: prof.email,
+        phone: prof.phone || '',
         role: prof.role,
       };
     } else {
@@ -601,6 +635,8 @@ function switchAuthTab(tab) {
   const signupBtn = document.getElementById('auth-tab-signup');
   const nameGroup = document.getElementById('auth-name-group');
   const nameInput = document.getElementById('login-name');
+  const phoneGroup = document.getElementById('auth-phone-group');
+  const phoneInput = document.getElementById('login-phone');
   const pwInput = document.getElementById('login-password');
   const titleEl = document.getElementById('auth-modal-title');
   const submitBtn = document.getElementById('auth-submit-btn');
@@ -614,6 +650,8 @@ function switchAuthTab(tab) {
     signupBtn.setAttribute('aria-selected', 'false');
     nameGroup.classList.add('hidden');
     nameInput.required = false;
+    phoneGroup?.classList.add('hidden');
+    if (phoneInput) phoneInput.required = false;
     pwInput.autocomplete = 'current-password';
     titleEl.textContent = 'Sign In to Owner2Tenant';
     submitBtn.textContent = 'Sign In to Owner2Tenant';
@@ -624,6 +662,8 @@ function switchAuthTab(tab) {
     signinBtn.setAttribute('aria-selected', 'false');
     nameGroup.classList.remove('hidden');
     nameInput.required = true;
+    phoneGroup?.classList.remove('hidden');
+    if (phoneInput) phoneInput.required = true;
     pwInput.autocomplete = 'new-password';
     titleEl.textContent = 'Create Owner2Tenant Account';
     submitBtn.textContent = 'Create Account';
@@ -675,6 +715,9 @@ async function handleAuthSubmit(e) {
   const submitBtn = document.getElementById('auth-submit-btn');
   const name = document.getElementById('login-name').value.trim();
   const email = normalizeEmail(document.getElementById('login-email').value);
+  const rawPhone = document.getElementById('login-phone')?.value.trim() || '';
+  const phoneDigits = rawPhone.replace(/\D/g, '');
+  const normalizedPhone = normalizePhone(rawPhone);
   const password = document.getElementById('login-password').value;
   const role = document.querySelector('input[name="login-role"]:checked')?.value || 'tenant';
 
@@ -689,24 +732,50 @@ async function handleAuthSubmit(e) {
     showAuthError('Password must be at least 6 characters long.');
     return;
   }
-  if (authTab === 'signup' && name.length < 2) {
-    showAuthError('Please enter your full name (at least 2 characters).');
-    return;
+  if (authTab === 'signup') {
+    if (name.length < 2) {
+      showAuthError('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (phoneDigits.length < 10 || phoneDigits.length > 15) {
+      showAuthError('Please enter a valid mobile number (10 to 15 digits).');
+      return;
+    }
   }
 
   submitBtn.disabled = true;
   try {
     if (supa) {
       if (authTab === 'signup') {
+        // Pre-check privacy-preserving blocklist & duplicates via RPC (server trigger also enforces this)
+        try {
+          const { data: checkRows, error: checkErr } = await supa.rpc('check_registration_allowed', {
+            p_email: email,
+            p_phone: normalizedPhone,
+          });
+          if (!checkErr && Array.isArray(checkRows) && checkRows[0] && checkRows[0].allowed === false) {
+            showAuthError(checkRows[0].reason || 'This email or mobile number cannot be used to create an account.');
+            return;
+          }
+        } catch {
+          // Migration not run yet; proceed cleanly
+        }
+
         const { data, error } = await supa.auth.signUp({
           email,
           password,
-          options: { data: { full_name: name, role } },
+          options: { data: { full_name: name, role, phone: normalizedPhone } },
         });
         if (error) {
           const msg = String(error.message || '').toLowerCase();
           if (error.status === 429 || error.code === 'over_email_send_rate_limit' || msg.includes('rate limit')) {
             showAuthError('Too many confirmation emails were sent right now. Please wait a little while and try signing up again.');
+          } else if (msg.includes('permanently blocked')) {
+            showAuthError('This email address or mobile number is permanently blocked from creating a new account.');
+          } else if (msg.includes('mobile number already exists')) {
+            showAuthError('An account with this mobile number already exists. Please sign in instead.');
+          } else if (msg.includes('database error saving new user')) {
+            showAuthError('Could not create account — this email or mobile number may already be registered or blocked.');
           } else {
             showAuthError(error.message);
           }
@@ -742,19 +811,33 @@ async function handleAuthSubmit(e) {
       // Clean empty local storage fallback (until Supabase is connected)
       const passwordHash = await hashPassword(password);
       if (authTab === 'signup') {
+        const emailHash = await hashIdentifier(email);
+        const phoneHash = await hashIdentifier(normalizedPhone);
+        if (bannedIdentifiers.some((b) => b.type === 'email' && b.hash === emailHash)) {
+          showAuthError('This email address is permanently blocked from creating a new account.');
+          return;
+        }
+        if (bannedIdentifiers.some((b) => b.type === 'phone' && b.hash === phoneHash)) {
+          showAuthError('This mobile number is permanently blocked from creating a new account.');
+          return;
+        }
         if (accounts.find((a) => normalizeEmail(a.email) === email)) {
           showAuthError('An account with this email already exists. Switch to Sign In.');
           return;
         }
+        if (accounts.find((a) => normalizePhone(a.phone) === normalizedPhone)) {
+          showAuthError('An account with this mobile number already exists. Switch to Sign In.');
+          return;
+        }
         const id = 'user-' + Date.now();
-        accounts.push({ id, name, email, passwordHash, role });
+        accounts.push({ id, name, email, phone: normalizedPhone, passwordHash, role });
         saveLocal(KEYS.ACCOUNTS, accounts);
-        currentUser = { id, name, email, role };
+        currentUser = { id, name, email, phone: normalizedPhone, role };
         emailLogs.unshift({
           id: 'em-' + Date.now(),
           to: email,
           subject: 'Welcome to Owner2Tenant',
-          body: `Hi ${name}, your local ${role} account (${email}) is ready. Connect Supabase for live sync and real emails.`,
+          body: `Hi ${name}, your local ${role} account (${email}) is ready.`,
           time: 'Just now',
         });
       } else {
@@ -772,7 +855,7 @@ async function handleAuthSubmit(e) {
           showAuthError(`This email is registered as a ${expected}. Select "${expected}" above.`);
           return;
         }
-        currentUser = { id: match.id, name: match.name, email: match.email, role: match.role };
+        currentUser = { id: match.id, name: match.name, email: match.email, phone: match.phone || '', role: match.role };
       }
       saveLocal(KEYS.USER, currentUser);
       saveLocal(KEYS.EMAILS, emailLogs);
@@ -1387,10 +1470,36 @@ async function handleSubmitFlag(e) {
           .map((f) => f.reporterId || normalizeEmail(f.reporterEmail))
       );
       if (uniqueReporters.size > AUTO_REMOVE_FLAG_THRESHOLD) {
-        listings = listings.filter((x) => x.id !== p.id);
-        requests = requests.filter((r) => r.propertyId !== p.id);
-        flags = flags.filter((f) => f.propertyId !== p.id);
-        delete contactsByProperty[p.id];
+        const ownerAcc = accounts.find((a) => a.id === p.ownerId || normalizeEmail(a.email) === normalizeEmail(p.ownerEmail));
+        const emailsToBan = new Set([normalizeEmail(p.ownerEmail), normalizeEmail(ownerAcc?.email)].filter(Boolean));
+        const phonesToBan = new Set([normalizePhone(ownerAcc?.phone)].filter(Boolean));
+        const ownedProps = listings.filter((x) => (p.ownerId ? x.ownerId === p.ownerId : normalizeEmail(x.ownerEmail) === normalizeEmail(p.ownerEmail)));
+        ownedProps.forEach((op) => {
+          const cPhone = normalizePhone(contactsByProperty[op.id]?.ownerPhone);
+          if (cPhone) phonesToBan.add(cPhone);
+        });
+
+        for (const em of emailsToBan) {
+          const h = await hashIdentifier(em);
+          if (!bannedIdentifiers.some((b) => b.hash === h)) {
+            bannedIdentifiers.push({ type: 'email', hash: h, role: 'landlord' });
+          }
+        }
+        for (const ph of phonesToBan) {
+          const h = await hashIdentifier(ph);
+          if (!bannedIdentifiers.some((b) => b.hash === h)) {
+            bannedIdentifiers.push({ type: 'phone', hash: h, role: 'landlord' });
+          }
+        }
+        saveLocal(KEYS.BANNED, bannedIdentifiers);
+
+        const removedPropIds = new Set(ownedProps.map((op) => op.id));
+        if (ownerAcc) accounts = accounts.filter((a) => a.id !== ownerAcc.id);
+        listings = listings.filter((x) => !removedPropIds.has(x.id));
+        requests = requests.filter((r) => !removedPropIds.has(r.propertyId));
+        flags = flags.filter((f) => !removedPropIds.has(f.propertyId));
+        removedPropIds.forEach((rid) => delete contactsByProperty[rid]);
+        saveLocal(KEYS.ACCOUNTS, accounts);
         saveLocal(KEYS.LISTINGS, listings);
         saveLocal(KEYS.REQUESTS, requests);
         saveLocal(KEYS.CONTACTS, contactsByProperty);
@@ -1404,7 +1513,7 @@ async function handleSubmitFlag(e) {
     renderListings();
     showToast(
       wasAutoRemoved
-        ? `Listing was automatically removed after exceeding ${AUTO_REMOVE_FLAG_THRESHOLD} flags.`
+        ? `Listing & owner account were removed after exceeding ${AUTO_REMOVE_FLAG_THRESHOLD} unique flags (email & mobile blocked).`
         : 'Listing flagged. Thank you for keeping Owner2Tenant clean.',
       'success'
     );
@@ -1453,7 +1562,7 @@ async function handleSubmitTenantFlag(e) {
   const submitBtn = document.getElementById('flag-tenant-submit-btn');
   if (!flagTenantTarget || !currentUser || currentUser.role !== 'landlord') return;
 
-  const { tenantId, tenantName } = flagTenantTarget;
+  const { tenantId, tenantName, tenantEmail } = flagTenantTarget;
   if (getMyFlagForTenant(tenantId)) {
     errBox.textContent = 'You have already flagged this tenant profile.';
     errBox.classList.remove('hidden');
@@ -1506,6 +1615,23 @@ async function handleSubmitTenantFlag(e) {
           .map((f) => f.reporterId || normalizeEmail(f.reporterEmail))
       );
       if (uniqueReporters.size > AUTO_REMOVE_FLAG_THRESHOLD) {
+        const tenantAcc = accounts.find((a) => a.id === tenantId);
+        const banEmail = normalizeEmail(tenantAcc?.email || tenantEmail);
+        const banPhone = normalizePhone(tenantAcc?.phone);
+        if (banEmail) {
+          const h = await hashIdentifier(banEmail);
+          if (!bannedIdentifiers.some((b) => b.hash === h)) {
+            bannedIdentifiers.push({ type: 'email', hash: h, role: 'tenant' });
+          }
+        }
+        if (banPhone) {
+          const h = await hashIdentifier(banPhone);
+          if (!bannedIdentifiers.some((b) => b.hash === h)) {
+            bannedIdentifiers.push({ type: 'phone', hash: h, role: 'tenant' });
+          }
+        }
+        saveLocal(KEYS.BANNED, bannedIdentifiers);
+
         accounts = accounts.filter((a) => a.id !== tenantId);
         requests = requests.filter((r) => r.tenantId !== tenantId);
         flags = flags.filter((f) => f.reporterId !== tenantId);
@@ -1524,7 +1650,7 @@ async function handleSubmitTenantFlag(e) {
     updateBadges();
     showToast(
       wasAutoRemoved
-        ? `Tenant profile (${tenantName}) exceeded ${AUTO_REMOVE_FLAG_THRESHOLD} flags and was automatically removed.`
+        ? `Tenant account (${tenantName}) exceeded ${AUTO_REMOVE_FLAG_THRESHOLD} unique flags and was removed (email & mobile blocked).`
         : `Tenant profile flagged. Thank you for keeping Owner2Tenant clean.`,
       'success'
     );
@@ -1771,8 +1897,12 @@ function openMyRequestsDrawer() {
 
 function syncLandlordFormEmail() {
   const emailInput = document.getElementById('lp-email');
-  if (emailInput && currentUser && currentUser.role === 'landlord') {
-    emailInput.value = currentUser.email;
+  const phoneInput = document.getElementById('lp-phone');
+  if (currentUser && currentUser.role === 'landlord') {
+    if (emailInput) emailInput.value = currentUser.email;
+    if (phoneInput && !phoneInput.value && currentUser.phone) {
+      phoneInput.value = currentUser.phone;
+    }
   }
 }
 
@@ -2514,6 +2644,7 @@ function clearLocalBrowserData() {
       tenantFlags = [];
       tenantFlagCountsById = {};
       occupiedDraftsByOwner = {};
+      bannedIdentifiers = [];
       accounts = [];
       currentUser = null;
       renderAuthNav();
