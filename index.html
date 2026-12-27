@@ -212,10 +212,6 @@
           </div>
 
           <div class="results-controls">
-            <label class="toggle-label">
-              <input id="toggle-available-only" type="checkbox" checked />
-              <span>Available only</span>
-            </label>
             <label for="sort-select" class="sr-only">Sort listings</label>
             <select id="sort-select" class="sort-select">
               <option value="featured">Sort: Recommended</option>
@@ -588,6 +584,10 @@
           <p class="footer-text" style="margin-top:0;">
             Owner contact details stay hidden until a visit request is accepted. Owner2Tenant is only for discovery — both sides should mutually verify identity, ownership, and agreements.
           </p>
+          <p class="footer-text" style="margin-top:12px;">
+            <strong>Contact Us:</strong>
+            <a class="footer-contact-link" href="mailto:flatconnectio@gmail.com">flatconnectio@gmail.com</a>
+          </p>
         </div>
       </div>
 
@@ -815,7 +815,7 @@
       <div class="modal-body">
         <form id="flag-listing-form" class="space-y-md" novalidate>
           <div class="notice-box error" style="font-weight:500;">
-            <span>Help keep Owner2Tenant broker-free and up to date. Your identity is kept private and never shown to the lister.</span>
+            <span>Help keep Owner2Tenant broker-free and up to date. Your identity is kept private. Listings flagged by more than 20 users are automatically removed.</span>
           </div>
 
           <div id="flag-error" class="notice-box error hidden" role="alert"></div>
@@ -848,6 +848,63 @@
           </div>
 
           <button type="submit" id="flag-submit-btn" class="flag-btn" style="padding:12px 18px; background:#dc2626; color:#ffffff; border-color:#dc2626;">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"></path>
+              <line x1="4" y1="22" x2="4" y2="15"></line>
+            </svg>
+            <span>Submit Red Flag</span>
+          </button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL: FLAG / REPORT TENANT PROFILE ================= -->
+  <div id="modal-flag-tenant" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="flag-tenant-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="flag-tenant-modal-title">Red Flag Tenant Profile</h3>
+          <p id="flag-tenant-subtitle" class="modal-subtitle">Tenant Name</p>
+        </div>
+        <button type="button" class="close-btn" data-close-modal="modal-flag-tenant" aria-label="Close modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <form id="flag-tenant-form" class="space-y-md" novalidate>
+          <div class="notice-box error" style="font-weight:500;">
+            <span>Report suspicious, broker, or abusive tenant profiles privately. Profiles flagged by more than 20 landlords are automatically removed.</span>
+          </div>
+
+          <div id="flag-tenant-error" class="notice-box error hidden" role="alert"></div>
+
+          <div>
+            <span class="field-label">Select Reason *</span>
+            <div class="flag-reason-list">
+              <label class="flag-reason-tile">
+                <input type="radio" name="flag-tenant-reason" value="Broker / Agent posing as tenant" checked />
+                <span>Broker / Agent posing as tenant</span>
+              </label>
+              <label class="flag-reason-tile">
+                <input type="radio" name="flag-tenant-reason" value="Fake or spam inquiry" />
+                <span>Fake or spam inquiry</span>
+              </label>
+              <label class="flag-reason-tile">
+                <input type="radio" name="flag-tenant-reason" value="Abusive or inappropriate behaviour" />
+                <span>Abusive or inappropriate behaviour</span>
+              </label>
+              <label class="flag-reason-tile">
+                <input type="radio" name="flag-tenant-reason" value="Other" />
+                <span>Other</span>
+              </label>
+            </div>
+          </div>
+
+          <div>
+            <label for="flag-tenant-note" class="field-label">Additional Details <span class="field-hint">(optional, max 300 chars)</span></label>
+            <textarea id="flag-tenant-note" rows="3" maxlength="300" class="field-control" placeholder="e.g., Claimed to be a tenant but asked to list the flat for clients."></textarea>
+          </div>
+
+          <button type="submit" id="flag-tenant-submit-btn" class="flag-btn" style="padding:12px 18px; background:#dc2626; color:#ffffff; border-color:#dc2626;">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"></path>
               <line x1="4" y1="22" x2="4" y2="15"></line>

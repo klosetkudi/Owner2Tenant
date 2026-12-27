@@ -17,8 +17,11 @@ const KEYS = {
   REQUESTS: 'o2t_requests_v3',
   EMAILS: 'o2t_emails_v3',
   FLAGS: 'o2t_flags_v3',
+  TENANT_FLAGS: 'o2t_tenant_flags_v3',
+  OCCUPIED_DRAFTS: 'o2t_occupied_drafts_v3',
 };
 
+const AUTO_REMOVE_FLAG_THRESHOLD = 20;
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
@@ -164,6 +167,9 @@ let requests = supa ? [] : loadLocal(KEYS.REQUESTS, []);
 let emailLogs = supa ? [] : loadLocal(KEYS.EMAILS, []);
 let flags = supa ? [] : loadLocal(KEYS.FLAGS, []);
 let flagCountsByProperty = {};
+let tenantFlags = supa ? [] : loadLocal(KEYS.TENANT_FLAGS, []);
+let tenantFlagCountsById = {};
+let occupiedDraftsByOwner = loadLocal(KEYS.OCCUPIED_DRAFTS, {});
 
 let activeMode = 'tenant';
 let authTab = 'signin';
@@ -172,6 +178,7 @@ let activeInboxFilter = 'ALL';
 let selectedPropertyId = null;
 let pendingPropertyId = null;
 let flagPropertyId = null;
+let flagTenantTarget = null;
 let confirmCallback = null;
 let uploadedPhotoDataUrl = '';
 let uploadedPhotoFile = null;
@@ -280,6 +287,8 @@ async function hydrateFromSupabase() {
   emailLogs = [];
   flags = [];
   flagCountsByProperty = {};
+  tenantFlags = [];
+  tenantFlagCountsById = {};
 
   // Anonymous aggregate flag counts (never exposes reporter identity)
   try {
@@ -332,6 +341,38 @@ async function hydrateFromSupabase() {
           flags = flagRows.map((f) => ({
             id: f.id,
             propertyId: f.property_id,
+            reporterId: f.reporter_id,
+            reporterEmail: f.reporter_email,
+            reason: f.reason,
+            note: f.note || '',
+            createdAt: formatTimeLabel(f.created_at),
+          }));
+        }
+      } catch {
+        // Migration not run yet; ignore cleanly
+      }
+    }
+
+    if (currentUser.role === 'landlord') {
+      try {
+        const { data: tfCountRows, error: tfCountErr } = await supa.rpc('get_tenant_flag_counts');
+        if (!tfCountErr && Array.isArray(tfCountRows)) {
+          tfCountRows.forEach((row) => {
+            tenantFlagCountsById[row.tenant_id] = Number(row.flag_count || 0);
+          });
+        }
+      } catch {
+        // Migration not run yet; ignore cleanly
+      }
+
+      try {
+        const { data: tfRows, error: tfErr } = await supa
+          .from('tenant_flags')
+          .select('id, tenant_id, reporter_id, reporter_email, reason, note, created_at');
+        if (!tfErr && Array.isArray(tfRows)) {
+          tenantFlags = tfRows.map((f) => ({
+            id: f.id,
+            tenantId: f.tenant_id,
             reporterId: f.reporter_id,
             reporterEmail: f.reporter_email,
             reason: f.reason,
@@ -422,6 +463,40 @@ function getFlagCountForProperty(propertyId) {
   return flags.filter((f) => f.propertyId === propertyId).length;
 }
 
+function getMyFlagForTenant(tenantId) {
+  if (!currentUser || currentUser.role !== 'landlord' || !tenantId) return null;
+  if (supa) {
+    return tenantFlags.find((f) => f.tenantId === tenantId && f.reporterId === currentUser.id) || null;
+  }
+  const email = normalizeEmail(currentUser.email);
+  return tenantFlags.find((f) => f.tenantId === tenantId && normalizeEmail(f.reporterEmail) === email) || null;
+}
+
+function getFlagCountForTenant(tenantId) {
+  if (!tenantId) return 0;
+  if (supa) return Number(tenantFlagCountsById[tenantId] || 0);
+  return tenantFlags.filter((f) => f.tenantId === tenantId).length;
+}
+
+function getOwnerDraftKey() {
+  if (!currentUser || currentUser.role !== 'landlord') return '';
+  return currentUser.id || normalizeEmail(currentUser.email);
+}
+
+function getMyOccupiedDrafts() {
+  const key = getOwnerDraftKey();
+  if (!key) return [];
+  const list = occupiedDraftsByOwner[key];
+  return Array.isArray(list) ? list : [];
+}
+
+function setMyOccupiedDrafts(nextList) {
+  const key = getOwnerDraftKey();
+  if (!key) return;
+  occupiedDraftsByOwner[key] = nextList;
+  saveLocal(KEYS.OCCUPIED_DRAFTS, occupiedDraftsByOwner);
+}
+
 // ==========================================================================
 // Modals, Drawers & Toasts
 // ==========================================================================
@@ -449,6 +524,8 @@ function closeModal(id) {
   if (!el) return;
   el.classList.add('hidden');
   if (id === 'modal-login' && !currentUser) pendingPropertyId = null;
+  if (id === 'modal-flag') flagPropertyId = null;
+  if (id === 'modal-flag-tenant') flagTenantTarget = null;
   syncBodyScroll();
 }
 
@@ -733,17 +810,21 @@ async function handleLogout() {
     emailLogs = [];
     contactsByProperty = {};
     flags = [];
+    tenantFlags = [];
+    tenantFlagCountsById = {};
   }
   currentUser = null;
   pendingPropertyId = null;
   selectedPropertyId = null;
   flagPropertyId = null;
+  flagTenantTarget = null;
   if (!supa) saveLocal(KEYS.USER, null);
 
   closeDrawerRequests();
   closeModal('modal-detail');
   closeModal('modal-visit');
   closeModal('modal-flag');
+  closeModal('modal-flag-tenant');
   closeModal('modal-email-log');
   renderAuthNav();
   switchMode('tenant');
@@ -834,6 +915,8 @@ function switchLandlordSubtab(sub) {
 function updateBadges() {
   const isLandlord = currentUser && currentUser.role === 'landlord';
   const myOwned = isLandlord ? getMyOwnedListings() : [];
+  const myDrafts = isLandlord ? getMyOccupiedDrafts() : [];
+  const totalMyListings = myOwned.length + myDrafts.length;
   const myLandlordReqs = isLandlord ? getMyLandlordRequests() : [];
   const myPending = myLandlordReqs.filter((r) => r.status === 'Pending').length;
   const myAccepted = myLandlordReqs.filter((r) => r.status === 'Accepted').length;
@@ -856,9 +939,9 @@ function updateBadges() {
     if (el) el.textContent = String(val);
   };
   setText('subtab-inbox-count', myPending);
-  setText('subtab-listings-count', myOwned.length);
+  setText('subtab-listings-count', totalMyListings);
   setText('subtab-emails-count', myEmails.length);
-  setText('kpi-listings', myOwned.length);
+  setText('kpi-listings', totalMyListings);
   setText('kpi-pending', myPending);
   setText('kpi-accepted', myAccepted);
   setText('kpi-emails', myEmails.length);
@@ -897,14 +980,13 @@ function getFilteredListings() {
   const pinQuery = document.getElementById('search-pincode').value.replace(/\D/g, '').trim();
   const bhk = document.getElementById('search-bhk').value;
   const profile = document.getElementById('search-profile').value;
-  const availableOnly = document.getElementById('toggle-available-only').checked;
   const sort = document.getElementById('sort-select').value;
 
   const filtered = listings.filter((p) => {
     const rules = p.rules || {};
     const features = p.features || {};
 
-    if (availableOnly && p.status !== 'Available') return false;
+    if (p.status !== 'Available') return false;
     if (pinQuery && !String(p.pincode || '').startsWith(pinQuery)) return false;
     if (bhk !== 'ALL' && p.bhk !== bhk) return false;
     if (profile !== 'ALL' && !isProfileAllowedForProperty(profile, p)) return false;
@@ -961,7 +1043,8 @@ function renderListings() {
   updateLocalityPills();
   const filtered = getFilteredListings();
 
-  if (listings.length === 0) {
+  const availableTotal = listings.filter((p) => p.status === 'Available').length;
+  if (availableTotal === 0) {
     countEl.textContent = '0 direct-owner homes listed yet';
     grid.innerHTML = '';
     empty.classList.remove('hidden');
@@ -1042,7 +1125,6 @@ function resetAllFilters() {
   document.getElementById('search-bhk').value = 'ALL';
   document.getElementById('search-profile').value = 'ALL';
   document.getElementById('sort-select').value = 'featured';
-  document.getElementById('toggle-available-only').checked = false;
   activeCategory = 'ALL';
   renderCategoryChips();
   renderListings();
@@ -1266,6 +1348,8 @@ async function handleSubmitFlag(e) {
   errBox.classList.add('hidden');
 
   try {
+    let wasAutoRemoved = false;
+
     if (supa) {
       const { error } = await supa.from('listing_flags').insert({
         property_id: p.id,
@@ -1286,6 +1370,7 @@ async function handleSubmitFlag(e) {
         return;
       }
       await hydrateFromSupabase();
+      wasAutoRemoved = !listings.some((x) => x.id === p.id);
     } else {
       flags.unshift({
         id: 'flag-' + Date.now(),
@@ -1296,13 +1381,153 @@ async function handleSubmitFlag(e) {
         note,
         createdAt: 'Just now',
       });
+      const uniqueReporters = new Set(
+        flags
+          .filter((f) => f.propertyId === p.id)
+          .map((f) => f.reporterId || normalizeEmail(f.reporterEmail))
+      );
+      if (uniqueReporters.size > AUTO_REMOVE_FLAG_THRESHOLD) {
+        listings = listings.filter((x) => x.id !== p.id);
+        requests = requests.filter((r) => r.propertyId !== p.id);
+        flags = flags.filter((f) => f.propertyId !== p.id);
+        delete contactsByProperty[p.id];
+        saveLocal(KEYS.LISTINGS, listings);
+        saveLocal(KEYS.REQUESTS, requests);
+        saveLocal(KEYS.CONTACTS, contactsByProperty);
+        wasAutoRemoved = true;
+      }
       saveLocal(KEYS.FLAGS, flags);
     }
 
     flagPropertyId = null;
     closeModal('modal-flag');
     renderListings();
-    showToast('Listing flagged. Thank you for keeping Owner2Tenant clean.', 'success');
+    showToast(
+      wasAutoRemoved
+        ? `Listing was automatically removed after exceeding ${AUTO_REMOVE_FLAG_THRESHOLD} flags.`
+        : 'Listing flagged. Thank you for keeping Owner2Tenant clean.',
+      'success'
+    );
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+// ==========================================================================
+// Red-Flag / Report Tenant Profile (Landlords)
+// ==========================================================================
+
+function openFlagTenantModal(tenantId, tenantName, tenantEmail) {
+  if (!currentUser || currentUser.role !== 'landlord') {
+    showToast('Only landlords can flag tenant profiles.', 'error');
+    return;
+  }
+  if (!tenantId) {
+    showToast('Tenant profile ID is unavailable for this request.', 'error');
+    return;
+  }
+  if (getMyFlagForTenant(tenantId)) {
+    showToast('You have already flagged this tenant profile.', 'info');
+    return;
+  }
+
+  flagTenantTarget = {
+    tenantId,
+    tenantName: tenantName || 'Tenant',
+    tenantEmail: tenantEmail || '',
+  };
+  document.getElementById('flag-tenant-subtitle').textContent = tenantEmail
+    ? `${flagTenantTarget.tenantName} (${tenantEmail})`
+    : flagTenantTarget.tenantName;
+  document.getElementById('flag-tenant-note').value = '';
+  document.getElementById('flag-tenant-error').classList.add('hidden');
+  const firstRadio = document.querySelector('input[name="flag-tenant-reason"]');
+  if (firstRadio) firstRadio.checked = true;
+
+  openModal('modal-flag-tenant');
+}
+
+async function handleSubmitTenantFlag(e) {
+  e.preventDefault();
+  const errBox = document.getElementById('flag-tenant-error');
+  const submitBtn = document.getElementById('flag-tenant-submit-btn');
+  if (!flagTenantTarget || !currentUser || currentUser.role !== 'landlord') return;
+
+  const { tenantId, tenantName } = flagTenantTarget;
+  if (getMyFlagForTenant(tenantId)) {
+    errBox.textContent = 'You have already flagged this tenant profile.';
+    errBox.classList.remove('hidden');
+    return;
+  }
+
+  const reason = document.querySelector('input[name="flag-tenant-reason"]:checked')?.value || 'Other';
+  const note = document.getElementById('flag-tenant-note').value.trim().slice(0, 300);
+  submitBtn.disabled = true;
+  errBox.classList.add('hidden');
+
+  try {
+    let wasAutoRemoved = false;
+
+    if (supa) {
+      const { error } = await supa.from('tenant_flags').insert({
+        tenant_id: tenantId,
+        reporter_id: currentUser.id,
+        reporter_email: currentUser.email,
+        reason,
+        note,
+      });
+      if (error) {
+        const msg = String(error.message || '').toLowerCase();
+        if (msg.includes('tenant_flags') && (msg.includes('does not exist') || msg.includes('schema cache'))) {
+          errBox.textContent = 'Tenant flagging is not enabled yet. Run supabase/add_moderation_and_occupied.sql in Supabase SQL Editor.';
+        } else if (error.code === '23505') {
+          errBox.textContent = 'You have already flagged this tenant profile.';
+        } else {
+          errBox.textContent = error.message;
+        }
+        errBox.classList.remove('hidden');
+        return;
+      }
+      await hydrateFromSupabase();
+      wasAutoRemoved = !requests.some((r) => r.tenantId === tenantId);
+    } else {
+      tenantFlags.unshift({
+        id: 'tflag-' + Date.now(),
+        tenantId,
+        reporterId: currentUser.id,
+        reporterEmail: currentUser.email,
+        reason,
+        note,
+        createdAt: 'Just now',
+      });
+      const uniqueReporters = new Set(
+        tenantFlags
+          .filter((f) => f.tenantId === tenantId)
+          .map((f) => f.reporterId || normalizeEmail(f.reporterEmail))
+      );
+      if (uniqueReporters.size > AUTO_REMOVE_FLAG_THRESHOLD) {
+        accounts = accounts.filter((a) => a.id !== tenantId);
+        requests = requests.filter((r) => r.tenantId !== tenantId);
+        flags = flags.filter((f) => f.reporterId !== tenantId);
+        tenantFlags = tenantFlags.filter((f) => f.tenantId !== tenantId);
+        saveLocal(KEYS.ACCOUNTS, accounts);
+        saveLocal(KEYS.REQUESTS, requests);
+        saveLocal(KEYS.FLAGS, flags);
+        wasAutoRemoved = true;
+      }
+      saveLocal(KEYS.TENANT_FLAGS, tenantFlags);
+    }
+
+    flagTenantTarget = null;
+    closeModal('modal-flag-tenant');
+    renderLandlordInbox();
+    updateBadges();
+    showToast(
+      wasAutoRemoved
+        ? `Tenant profile (${tenantName}) exceeded ${AUTO_REMOVE_FLAG_THRESHOLD} flags and was automatically removed.`
+        : `Tenant profile flagged. Thank you for keeping Owner2Tenant clean.`,
+      'success'
+    );
   } finally {
     submitBtn.disabled = false;
   }
@@ -1571,6 +1796,8 @@ function renderLandlordInbox() {
   container.innerHTML = visible
     .map((r) => {
       const statusClass = r.status.toLowerCase();
+      const tFlagCount = getFlagCountForTenant(r.tenantId);
+      const myTenantFlag = getMyFlagForTenant(r.tenantId);
       return `
         <div class="request-card">
           <div class="request-main">
@@ -1578,6 +1805,7 @@ function renderLandlordInbox() {
               <span class="request-name">${escapeHtml(r.tenantName)}</span>
               <span class="request-email">(${escapeHtml(r.tenantEmail)})</span>
               <span class="status-badge ${statusClass}">${escapeHtml(r.status)}</span>
+              ${tFlagCount > 0 ? `<span class="tenant-flag-pill" title="Flagged by landlords">⚑ Flagged (${tFlagCount})</span>` : ''}
             </div>
             <div class="request-prop">For: ${escapeHtml(r.propertyTitle)} — ${escapeHtml(r.propertyLocality)}</div>
             <div class="request-meta-tags">
@@ -1597,6 +1825,11 @@ function renderLandlordInbox() {
                   <button type="button" class="btn btn-danger-ghost" data-req-action="Spam" data-req-id="${escapeHtml(r.id)}">Report Spam / Broker</button>
                 `
                 : `<div class="status-done-box">${r.status === 'Accepted' ? '✓ Contact shared with tenant' : 'Request declined'}</div>`
+            }
+            ${
+              myTenantFlag
+                ? `<button type="button" disabled class="flag-tenant-btn">⚑ Flagged by You</button>`
+                : `<button type="button" class="flag-tenant-btn" data-flag-tenant="${escapeHtml(r.tenantId || '')}" data-flag-tenant-name="${escapeHtml(r.tenantName)}" data-flag-tenant-email="${escapeHtml(r.tenantEmail)}">⚑ Red Flag Tenant</button>`
             }
           </div>
         </div>
@@ -1882,7 +2115,9 @@ function renderLandlordListings() {
   if (!grid) return;
 
   const myListings = getMyOwnedListings();
-  if (myListings.length === 0) {
+  const myDrafts = getMyOccupiedDrafts();
+
+  if (myListings.length === 0 && myDrafts.length === 0) {
     grid.innerHTML = `
       <div class="empty-state" style="grid-column: 1 / -1; padding:44px 20px;">
         <h3 style="font-size:1rem;">You haven't published any listings yet</h3>
@@ -1894,17 +2129,18 @@ function renderLandlordListings() {
     return;
   }
 
-  grid.innerHTML = myListings
+  const activeCardsHtml = myListings
     .map((p) => {
       const safePhoto = sanitizePhotoUrl(p.photo);
+      const isOccupied = p.status === 'Occupied';
       const pendingForFlat = requests.filter((r) => r.propertyId === p.id && r.status === 'Pending').length;
       return `
-        <div class="manage-card">
+        <div class="manage-card ${isOccupied ? 'is-occupied-draft' : ''}">
           <div class="manage-media property-media ${safePhoto ? '' : 'is-broken'}" style="border:0; border-radius:0; margin:0;">
             ${safePhoto ? `<img data-photo src="${escapeHtml(safePhoto)}" alt="${escapeHtml(p.title)}" />` : ''}
             ${fallbackMarkup()}
             <div class="media-badges">
-              <span class="media-badge ${p.status === 'Available' ? 'verified' : 'self'}">${escapeHtml(p.status)}</span>
+              <span class="media-badge ${isOccupied ? 'self' : 'verified'}">${isOccupied ? 'Occupied · Hidden' : 'Available'}</span>
               ${pendingForFlat > 0 ? `<span class="media-badge light">${pendingForFlat} Pending</span>` : ''}
             </div>
           </div>
@@ -1914,11 +2150,15 @@ function renderLandlordListings() {
               <p class="manage-sub">${escapeHtml(p.locality)} (${escapeHtml(p.pincode)}) · ${escapeHtml(p.bhk)} · ${p.verifiedOwner ? 'Verified' : 'Self-Listed'}</p>
               <div class="manage-rent">${formatINR(p.rent)}/mo</div>
             </div>
+            <label class="occupied-checkbox-row ${isOccupied ? 'is-occupied' : ''}">
+              <input type="checkbox" ${isOccupied ? 'checked' : ''} data-occupied-checkbox="${escapeHtml(p.id)}" data-is-draft="false" />
+              <span class="occupied-checkbox-copy">
+                <span class="occupied-checkbox-title">Occupied</span>
+                <span class="occupied-checkbox-hint">${isOccupied ? 'Hidden from search — uncheck to re-list.' : 'Check to remove from search &amp; database.'}</span>
+              </span>
+            </label>
             <div class="manage-actions">
-              <button type="button" class="btn btn-outline btn-sm flex-1" data-toggle-prop="${escapeHtml(p.id)}">
-                Mark ${p.status === 'Available' ? 'Occupied' : 'Available'}
-              </button>
-              <button type="button" class="btn btn-danger-ghost" data-delete-prop="${escapeHtml(p.id)}">Delete</button>
+              <button type="button" class="btn btn-danger-ghost flex-1" data-delete-prop="${escapeHtml(p.id)}">Delete Listing</button>
             </div>
           </div>
         </div>
@@ -1926,29 +2166,256 @@ function renderLandlordListings() {
     })
     .join('');
 
+  const draftCardsHtml = myDrafts
+    .map((d) => {
+      const safePhoto = sanitizePhotoUrl(d.photo);
+      return `
+        <div class="manage-card is-occupied-draft">
+          <div class="manage-media property-media ${safePhoto ? '' : 'is-broken'}" style="border:0; border-radius:0; margin:0;">
+            ${safePhoto ? `<img data-photo src="${escapeHtml(safePhoto)}" alt="${escapeHtml(d.title)}" />` : ''}
+            ${fallbackMarkup()}
+            <div class="media-badges">
+              <span class="media-badge self">Occupied · Hidden</span>
+            </div>
+          </div>
+          <div class="manage-body">
+            <div>
+              <h4 class="manage-title">${escapeHtml(d.title)}</h4>
+              <p class="manage-sub">${escapeHtml(d.locality)} (${escapeHtml(d.pincode)}) · ${escapeHtml(d.bhk)} · Saved on this device</p>
+              <div class="manage-rent">${formatINR(d.rent)}/mo</div>
+            </div>
+            <label class="occupied-checkbox-row is-occupied">
+              <input type="checkbox" checked data-occupied-checkbox="${escapeHtml(d.id)}" data-is-draft="true" />
+              <span class="occupied-checkbox-copy">
+                <span class="occupied-checkbox-title">Occupied</span>
+                <span class="occupied-checkbox-hint">Removed from search &amp; database — uncheck to re-list.</span>
+              </span>
+            </label>
+            <div class="manage-actions">
+              <button type="button" class="btn btn-danger-ghost flex-1" data-delete-draft="${escapeHtml(d.id)}">Delete Saved Draft</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  grid.innerHTML = activeCardsHtml + draftCardsHtml;
   attachPhotoFallbacks(grid);
 }
 
-async function toggleListingStatus(id) {
-  const prop = getMyOwnedListings().find((p) => p.id === id);
-  if (!prop) {
-    showToast('You can only update your own listings.', 'error');
-    return;
-  }
-  const nextStatus = prop.status === 'Available' ? 'Occupied' : 'Available';
-  if (supa) {
-    const { error } = await supa.from('properties').update({ status: nextStatus }).eq('id', id);
-    if (error) {
-      showToast('Update failed: ' + error.message, 'error');
+async function handleToggleOccupiedCheckbox(id, isNowOccupied, isDraft, checkboxEl) {
+  if (!currentUser || currentUser.role !== 'landlord') return;
+  if (checkboxEl) checkboxEl.disabled = true;
+
+  try {
+    if (isNowOccupied && !isDraft) {
+      // Checking "Occupied" on an active listing -> snapshot locally & DELETE from DB
+      const prop = getMyOwnedListings().find((p) => p.id === id);
+      if (!prop) {
+        showToast('You can only update your own listings.', 'error');
+        return;
+      }
+      const contact = getUnlockedContact(prop);
+      if (supa && !contact?.ownerPhone) {
+        showToast('Could not read private phone number to back up this listing. Refresh and try again.', 'error');
+        if (checkboxEl) checkboxEl.checked = false;
+        return;
+      }
+
+      const draft = {
+        id: prop.id,
+        title: prop.title,
+        locality: prop.locality,
+        pincode: prop.pincode,
+        bhk: prop.bhk,
+        areaSqft: prop.areaSqft,
+        furnishing: prop.furnishing,
+        rent: prop.rent,
+        deposit: prop.deposit,
+        maintenance: prop.maintenance || 0,
+        availableFrom: prop.availableFrom || 'Immediate',
+        photo: prop.photo || '',
+        rules: { ...(prop.rules || {}) },
+        features: { ...(prop.features || {}) },
+        description: prop.description,
+        ownerName: prop.ownerName || currentUser.name,
+        ownerEmail: currentUser.email,
+        ownerPhone: contact?.ownerPhone || '',
+        verifiedOwner: Boolean(prop.verifiedOwner),
+        occupiedAt: new Date().toISOString(),
+      };
+
+      const prevDrafts = getMyOccupiedDrafts();
+      setMyOccupiedDrafts([draft, ...prevDrafts.filter((d) => d.id !== draft.id)]);
+
+      if (supa) {
+        const { error } = await supa.from('properties').delete().eq('id', id);
+        if (error) {
+          // Roll back local draft backup if DB deletion failed
+          setMyOccupiedDrafts(prevDrafts);
+          showToast('Could not mark Occupied: ' + error.message, 'error');
+          if (checkboxEl) checkboxEl.checked = false;
+          return;
+        }
+        await hydrateFromSupabase();
+      } else {
+        listings = listings.filter((p) => p.id !== id);
+        requests = requests.filter((r) => r.propertyId !== id);
+        flags = flags.filter((f) => f.propertyId !== id);
+        delete contactsByProperty[id];
+        saveLocal(KEYS.LISTINGS, listings);
+        saveLocal(KEYS.REQUESTS, requests);
+        saveLocal(KEYS.FLAGS, flags);
+        saveLocal(KEYS.CONTACTS, contactsByProperty);
+      }
+
+      renderLandlordListings();
+      renderLandlordInbox();
+      updateBadges();
+      showToast('Marked Occupied — removed from search and database. Uncheck on this device to re-list.', 'info');
       return;
     }
-    await hydrateFromSupabase();
-  } else {
-    prop.status = nextStatus;
-    saveLocal(KEYS.LISTINGS, listings);
+
+    if (!isNowOccupied && isDraft) {
+      // Unchecking "Occupied" on a saved draft -> re-INSERT into DB & make searchable again
+      const draft = getMyOccupiedDrafts().find((d) => d.id === id);
+      if (!draft) {
+        showToast('Saved listing draft was not found on this device.', 'error');
+        return;
+      }
+
+      if (supa) {
+        const { data: insertedProp, error: insertErr } = await supa
+          .from('properties')
+          .insert({
+            owner_id: currentUser.id,
+            owner_name: draft.ownerName || currentUser.name,
+            title: draft.title,
+            locality: draft.locality,
+            pincode: draft.pincode,
+            bhk: draft.bhk,
+            area_sqft: draft.areaSqft,
+            furnishing: draft.furnishing,
+            rent: draft.rent,
+            deposit: Math.max(0, draft.deposit || 0),
+            maintenance: Math.max(0, draft.maintenance || 0),
+            available_from: draft.availableFrom || 'Immediate',
+            photo_url: draft.photo || '',
+            description: draft.description,
+            rule_family: Boolean(draft.rules?.family),
+            rule_working_professionals: Boolean(draft.rules?.workingProfessionals),
+            rule_bachelors: Boolean(draft.rules?.bachelors),
+            rule_pets: Boolean(draft.rules?.pets),
+            rule_veg_only: Boolean(draft.rules?.vegOnly),
+            feat_near_metro: Boolean(draft.features?.nearMetro),
+            feat_newly_renovated: Boolean(draft.features?.newlyRenovated),
+            feat_gated_society: Boolean(draft.features?.gatedSociety),
+            status: 'Available',
+          })
+          .select('id')
+          .single();
+
+        if (insertErr || !insertedProp) {
+          showToast('Could not re-list property: ' + (insertErr?.message || 'Unknown error'), 'error');
+          if (checkboxEl) checkboxEl.checked = true;
+          return;
+        }
+
+        const { error: contactErr } = await supa.from('property_contacts').insert({
+          property_id: insertedProp.id,
+          owner_id: currentUser.id,
+          owner_email: currentUser.email,
+          owner_phone: draft.ownerPhone || '',
+        });
+
+        if (contactErr) {
+          await supa.from('properties').delete().eq('id', insertedProp.id);
+          showToast('Could not restore contact details: ' + contactErr.message, 'error');
+          if (checkboxEl) checkboxEl.checked = true;
+          return;
+        }
+
+        setMyOccupiedDrafts(getMyOccupiedDrafts().filter((d) => d.id !== id));
+        await hydrateFromSupabase();
+      } else {
+        const restoredId = 'prop-' + Date.now();
+        listings.unshift({
+          id: restoredId,
+          ownerId: currentUser.id,
+          title: draft.title,
+          locality: draft.locality,
+          pincode: draft.pincode,
+          bhk: draft.bhk,
+          areaSqft: draft.areaSqft,
+          furnishing: draft.furnishing,
+          rent: draft.rent,
+          deposit: Math.max(0, draft.deposit || 0),
+          maintenance: Math.max(0, draft.maintenance || 0),
+          availableFrom: draft.availableFrom || 'Immediate',
+          photo: draft.photo || '',
+          rules: { ...(draft.rules || {}) },
+          features: { ...(draft.features || {}) },
+          description: draft.description,
+          ownerName: draft.ownerName || currentUser.name,
+          ownerEmail: currentUser.email,
+          status: 'Available',
+          verifiedOwner: false,
+        });
+        contactsByProperty[restoredId] = {
+          ownerEmail: currentUser.email,
+          ownerPhone: draft.ownerPhone || '',
+        };
+        saveLocal(KEYS.LISTINGS, listings);
+        saveLocal(KEYS.CONTACTS, contactsByProperty);
+        setMyOccupiedDrafts(getMyOccupiedDrafts().filter((d) => d.id !== id));
+      }
+
+      renderLandlordListings();
+      updateBadges();
+      showToast('Listing is now Available and visible in search again.', 'success');
+      return;
+    }
+
+    if (!isNowOccupied && !isDraft) {
+      // Legacy pre-update row still sitting in DB with status='Occupied'
+      const prop = getMyOwnedListings().find((p) => p.id === id);
+      if (!prop) return;
+      if (supa) {
+        const { error } = await supa.from('properties').update({ status: 'Available' }).eq('id', id);
+        if (error) {
+          showToast('Update failed: ' + error.message, 'error');
+          if (checkboxEl) checkboxEl.checked = true;
+          return;
+        }
+        await hydrateFromSupabase();
+      } else {
+        prop.status = 'Available';
+        saveLocal(KEYS.LISTINGS, listings);
+      }
+      renderLandlordListings();
+      updateBadges();
+      showToast('Listing is now Available and visible in search again.', 'success');
+    }
+  } finally {
+    if (checkboxEl) checkboxEl.disabled = false;
   }
-  renderLandlordListings();
-  showToast(`Listing marked as ${nextStatus}.`, 'info');
+}
+
+function deleteOccupiedDraft(id) {
+  const draft = getMyOccupiedDrafts().find((d) => d.id === id);
+  if (!draft) return;
+  openConfirmModal(
+    'Delete Saved Draft',
+    `Permanently remove the saved Occupied copy of "${draft.title}" from this device?`,
+    'Delete Draft',
+    () => {
+      setMyOccupiedDrafts(getMyOccupiedDrafts().filter((d) => d.id !== id));
+      renderLandlordListings();
+      updateBadges();
+      showToast('Saved draft removed.', 'info');
+    }
+  );
 }
 
 function deleteListing(id) {
@@ -2044,6 +2511,9 @@ function clearLocalBrowserData() {
       emailLogs = [];
       flags = [];
       flagCountsByProperty = {};
+      tenantFlags = [];
+      tenantFlagCountsById = {};
+      occupiedDraftsByOwner = {};
       accounts = [];
       currentUser = null;
       renderAuthNav();
@@ -2078,7 +2548,7 @@ function bindEvents() {
     e.preventDefault();
     renderListings();
   });
-  ['search-bhk', 'search-profile', 'sort-select', 'toggle-available-only'].forEach((id) => {
+  ['search-bhk', 'search-profile', 'sort-select'].forEach((id) => {
     document.getElementById(id)?.addEventListener('change', renderListings);
   });
   document.getElementById('search-area')?.addEventListener('input', renderListings);
@@ -2157,6 +2627,7 @@ function bindEvents() {
 
   document.getElementById('visit-request-form')?.addEventListener('submit', handleSubmitVisitRequest);
   document.getElementById('flag-listing-form')?.addEventListener('submit', handleSubmitFlag);
+  document.getElementById('flag-tenant-form')?.addEventListener('submit', handleSubmitTenantFlag);
   document.getElementById('lp-photo-file')?.addEventListener('change', handlePhotoFileChange);
   document.getElementById('list-property-form')?.addEventListener('submit', handlePublishProperty);
   document.getElementById('lp-pincode')?.addEventListener('input', (e) => {
@@ -2178,13 +2649,29 @@ function bindEvents() {
     renderLandlordInbox();
   });
   document.getElementById('landlord-inbox-list')?.addEventListener('click', (e) => {
+    const flagTenantBtn = e.target.closest('[data-flag-tenant]');
+    if (flagTenantBtn) {
+      openFlagTenantModal(
+        flagTenantBtn.dataset.flagTenant,
+        flagTenantBtn.dataset.flagTenantName,
+        flagTenantBtn.dataset.flagTenantEmail
+      );
+      return;
+    }
     const btn = e.target.closest('[data-req-action]');
     if (btn) updateRequestStatus(btn.dataset.reqId, btn.dataset.reqAction);
   });
+  document.getElementById('landlord-listings-grid')?.addEventListener('change', (e) => {
+    const checkbox = e.target.closest('[data-occupied-checkbox]');
+    if (!checkbox) return;
+    const id = checkbox.dataset.occupiedCheckbox;
+    const isDraft = checkbox.dataset.isDraft === 'true';
+    handleToggleOccupiedCheckbox(id, checkbox.checked, isDraft, checkbox);
+  });
   document.getElementById('landlord-listings-grid')?.addEventListener('click', (e) => {
-    const toggleBtn = e.target.closest('[data-toggle-prop]');
-    if (toggleBtn) {
-      toggleListingStatus(toggleBtn.dataset.toggleProp);
+    const delDraftBtn = e.target.closest('[data-delete-draft]');
+    if (delDraftBtn) {
+      deleteOccupiedDraft(delDraftBtn.dataset.deleteDraft);
       return;
     }
     const delBtn = e.target.closest('[data-delete-prop]');
