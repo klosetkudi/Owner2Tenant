@@ -194,6 +194,8 @@ let bannedIdentifiers = supa ? [] : loadLocal(KEYS.BANNED, []);
 
 let activeMode = 'tenant';
 let authTab = 'signin';
+let authContextRole = 'tenant';
+let pendingSwitchRole = null;
 let activeCategory = 'ALL';
 let activeInboxFilter = 'ALL';
 let selectedPropertyId = null;
@@ -597,6 +599,33 @@ function showToast(message, type = 'info') {
 // Authentication (Supabase Auth OR clean local fallback)
 // ==========================================================================
 
+function displayRoleLabel(role) {
+  return role === 'landlord' ? 'Owner' : 'Tenant';
+}
+
+function updateAuthModalLabels() {
+  const titleEl = document.getElementById('auth-modal-title');
+  const subtitleEl = document.getElementById('auth-role-subtitle');
+  const submitBtn = document.getElementById('auth-submit-btn');
+  const roleWord = displayRoleLabel(authContextRole);
+
+  if (subtitleEl) subtitleEl.textContent = `${roleWord} Account Portal`;
+  if (authTab === 'signin') {
+    if (titleEl) titleEl.textContent = `Sign In as ${roleWord}`;
+    if (submitBtn) submitBtn.textContent = `Sign In as ${roleWord}`;
+  } else {
+    if (titleEl) titleEl.textContent = `Create ${roleWord} Account`;
+    if (submitBtn) submitBtn.textContent = `Create ${roleWord} Account`;
+  }
+}
+
+function openAuthModalForRole(role) {
+  authContextRole = role === 'landlord' ? 'landlord' : 'tenant';
+  hideAuthError();
+  updateAuthModalLabels();
+  openModal('modal-login');
+}
+
 function renderAuthNav() {
   const container = document.getElementById('auth-nav-container');
   if (!container) return;
@@ -611,9 +640,11 @@ function renderAuthNav() {
         <span>Sign In</span>
       </button>
     `;
-    document.getElementById('btn-header-login')?.addEventListener('click', () => openModal('modal-login'));
+    document.getElementById('btn-header-login')?.addEventListener('click', () => {
+      openAuthModalForRole(activeMode === 'landlord' ? 'landlord' : 'tenant');
+    });
   } else {
-    const roleLabel = currentUser.role === 'landlord' ? 'Landlord' : 'Tenant';
+    const roleLabel = displayRoleLabel(currentUser.role);
     container.innerHTML = `
       <div class="user-pill">
         <span class="user-role-tag">${escapeHtml(roleLabel)}</span>
@@ -638,8 +669,6 @@ function switchAuthTab(tab) {
   const phoneGroup = document.getElementById('auth-phone-group');
   const phoneInput = document.getElementById('login-phone');
   const pwInput = document.getElementById('login-password');
-  const titleEl = document.getElementById('auth-modal-title');
-  const submitBtn = document.getElementById('auth-submit-btn');
 
   hideAuthError();
 
@@ -653,8 +682,6 @@ function switchAuthTab(tab) {
     phoneGroup?.classList.add('hidden');
     if (phoneInput) phoneInput.required = false;
     pwInput.autocomplete = 'current-password';
-    titleEl.textContent = 'Sign In to Owner2Tenant';
-    submitBtn.textContent = 'Sign In to Owner2Tenant';
   } else {
     signupBtn.classList.add('is-active');
     signupBtn.setAttribute('aria-selected', 'true');
@@ -665,9 +692,8 @@ function switchAuthTab(tab) {
     phoneGroup?.classList.remove('hidden');
     if (phoneInput) phoneInput.required = true;
     pwInput.autocomplete = 'new-password';
-    titleEl.textContent = 'Create Owner2Tenant Account';
-    submitBtn.textContent = 'Create Account';
   }
+  updateAuthModalLabels();
 }
 
 function resetPasswordVisibility() {
@@ -719,7 +745,7 @@ async function handleAuthSubmit(e) {
   const phoneDigits = rawPhone.replace(/\D/g, '');
   const normalizedPhone = normalizePhone(rawPhone);
   const password = document.getElementById('login-password').value;
-  const role = document.querySelector('input[name="login-role"]:checked')?.value || 'tenant';
+  const role = authContextRole;
 
   const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
   const blockedFake = ['test@test.com', 'fake@fake.com', 'a@a.com', 'abc@abc.com'];
@@ -801,10 +827,10 @@ async function handleAuthSubmit(e) {
         return;
       }
       if (currentUser.role !== role) {
-        const expected = currentUser.role === 'landlord' ? 'Landlord' : 'Tenant';
+        const expected = displayRoleLabel(currentUser.role);
         await supa.auth.signOut();
         currentUser = null;
-        showAuthError(`This email is registered as a ${expected}. Select "${expected}" and try again.`);
+        showAuthError(`This email is registered as ${expected === 'Owner' ? 'an Owner' : 'a Tenant'}. Please use the ${expected === 'Owner' ? 'Owners' : 'Tenants'} tab to sign in.`);
         return;
       }
     } else {
@@ -837,7 +863,7 @@ async function handleAuthSubmit(e) {
           id: 'em-' + Date.now(),
           to: email,
           subject: 'Welcome to Owner2Tenant',
-          body: `Hi ${name}, your local ${role} account (${email}) is ready.`,
+          body: `Hi ${name}, your local ${displayRoleLabel(role).toLowerCase()} account (${email}) is ready.`,
           time: 'Just now',
         });
       } else {
@@ -851,8 +877,8 @@ async function handleAuthSubmit(e) {
           return;
         }
         if (match.role !== role) {
-          const expected = match.role === 'landlord' ? 'Landlord' : 'Tenant';
-          showAuthError(`This email is registered as a ${expected}. Select "${expected}" above.`);
+          const expected = displayRoleLabel(match.role);
+          showAuthError(`This email is registered as ${expected === 'Owner' ? 'an Owner' : 'a Tenant'}. Please use the ${expected === 'Owner' ? 'Owners' : 'Tenants'} tab to sign in.`);
           return;
         }
         currentUser = { id: match.id, name: match.name, email: match.email, phone: match.phone || '', role: match.role };
@@ -870,7 +896,7 @@ async function handleAuthSubmit(e) {
     renderAuthNav();
     renderEmailLogs();
     showToast(
-      `Signed in as ${currentUser.role === 'landlord' ? 'Landlord' : 'Tenant'} (${currentUser.email})`,
+      `Signed in as ${displayRoleLabel(currentUser.role)} (${currentUser.email})`,
       'success'
     );
 
@@ -925,23 +951,23 @@ function openRoleNotice(message) {
 
 function switchMode(mode) {
   if (!currentUser && mode === 'landlord') {
-    const landlordRadio = document.querySelector('input[name="login-role"][value="landlord"]');
-    if (landlordRadio) landlordRadio.checked = true;
-    openModal('modal-login');
-    showToast('Please sign in as a Landlord to list properties or manage requests.', 'info');
+    openAuthModalForRole('landlord');
+    showToast('Please sign in or create an account as an Owner to list properties or manage requests.', 'info');
     return;
   }
 
   if (currentUser) {
     if (mode === 'landlord' && currentUser.role === 'tenant') {
+      pendingSwitchRole = 'landlord';
       openRoleNotice(
-        'You are logged in as a Tenant. Please log out first and log in as a Landlord to list properties or manage requests.'
+        'You are logged in as a Tenant. Please log out first and sign in as an Owner to list properties or manage requests.'
       );
       return;
     }
     if (mode === 'tenant' && currentUser.role === 'landlord') {
+      pendingSwitchRole = 'tenant';
       openRoleNotice(
-        'You are logged in as a Landlord. Please log out first and log in as a Tenant to browse and request visits.'
+        'You are logged in as an Owner. Please log out first and sign in as a Tenant to browse and request visits.'
       );
       return;
     }
@@ -1220,14 +1246,13 @@ function resetAllFilters() {
 function openPropertyDetail(id) {
   if (!currentUser) {
     pendingPropertyId = id;
-    const tenantRadio = document.querySelector('input[name="login-role"][value="tenant"]');
-    if (tenantRadio) tenantRadio.checked = true;
-    openModal('modal-login');
-    showToast('Please sign in as a Tenant to view full property details.', 'info');
+    openAuthModalForRole('tenant');
+    showToast('Please sign in or create a Tenant account to view full property details.', 'info');
     return;
   }
   if (currentUser.role === 'landlord') {
-    openRoleNotice('You are logged in as a Landlord. Please log out first and log in as a Tenant to view property details.');
+    pendingSwitchRole = 'tenant';
+    openRoleNotice('You are logged in as an Owner. Please log out first and sign in as a Tenant to view property details.');
     return;
   }
 
@@ -1246,7 +1271,7 @@ function openPropertyDetail(id) {
   if (visStatus === 'Accepted' && unlocked) {
     actionArea = `
       <div class="unlocked-box">
-        <div class="unlocked-title">✓ Landlord Accepted — Contact Unlocked</div>
+        <div class="unlocked-title">✓ Owner Accepted — Contact Unlocked</div>
         <strong>${escapeHtml(p.ownerName)}</strong>
         <div class="contact-link-row">
           <a class="contact-link" href="mailto:${escapeHtml(unlocked.ownerEmail)}">${escapeHtml(unlocked.ownerEmail)}</a>
@@ -1387,7 +1412,7 @@ function openFlagModal(propId) {
   if (!currentUser) {
     closeModal('modal-detail');
     pendingPropertyId = propId;
-    openModal('modal-login');
+    openAuthModalForRole('tenant');
     return;
   }
   if (currentUser.role !== 'tenant') {
@@ -1528,7 +1553,7 @@ async function handleSubmitFlag(e) {
 
 function openFlagTenantModal(tenantId, tenantName, tenantEmail) {
   if (!currentUser || currentUser.role !== 'landlord') {
-    showToast('Only landlords can flag tenant profiles.', 'error');
+    showToast('Only owners can flag tenant profiles.', 'error');
     return;
   }
   if (!tenantId) {
@@ -1667,12 +1692,13 @@ function openVisitRequestModal(propId) {
   if (!currentUser) {
     closeModal('modal-detail');
     pendingPropertyId = propId;
-    openModal('modal-login');
+    openAuthModalForRole('tenant');
     return;
   }
   if (currentUser.role === 'landlord') {
     closeModal('modal-detail');
-    openRoleNotice('Log out of Landlord mode to request visits as a Tenant.');
+    pendingSwitchRole = 'tenant';
+    openRoleNotice('Log out of Owner mode to request visits as a Tenant.');
     return;
   }
 
@@ -1826,7 +1852,8 @@ async function handleSubmitVisitRequest(e) {
 
 function openMyRequestsDrawer() {
   if (currentUser && currentUser.role === 'landlord') {
-    openRoleNotice('Log out of Landlord mode to view tenant visit requests.');
+    pendingSwitchRole = 'tenant';
+    openRoleNotice('Log out of Owner mode to view tenant visit requests.');
     return;
   }
 
@@ -1842,7 +1869,7 @@ function openMyRequestsDrawer() {
     `;
     document.getElementById('btn-drawer-login')?.addEventListener('click', () => {
       closeDrawerRequests();
-      openModal('modal-login');
+      openAuthModalForRole('tenant');
     });
   } else if (myReqs.length === 0) {
     listEl.innerHTML = `<div style="text-align:center; padding:48px 16px; font-size:0.875rem; color:var(--ink-muted);">You haven't submitted any visit requests yet.</div>`;
@@ -1935,7 +1962,7 @@ function renderLandlordInbox() {
               <span class="request-name">${escapeHtml(r.tenantName)}</span>
               <span class="request-email">(${escapeHtml(r.tenantEmail)})</span>
               <span class="status-badge ${statusClass}">${escapeHtml(r.status)}</span>
-              ${tFlagCount > 0 ? `<span class="tenant-flag-pill" title="Flagged by landlords">⚑ Flagged (${tFlagCount})</span>` : ''}
+              ${tFlagCount > 0 ? `<span class="tenant-flag-pill" title="Flagged by owners">⚑ Flagged (${tFlagCount})</span>` : ''}
             </div>
             <div class="request-prop">For: ${escapeHtml(r.propertyTitle)} — ${escapeHtml(r.propertyLocality)}</div>
             <div class="request-meta-tags">
@@ -2623,7 +2650,7 @@ function renderEmailLogs() {
   if (modalEl) modalEl.innerHTML = html;
   document.getElementById('btn-email-modal-login')?.addEventListener('click', () => {
     closeModal('modal-email-log');
-    openModal('modal-login');
+    openAuthModalForRole(activeMode === 'landlord' ? 'landlord' : 'tenant');
   });
 }
 
@@ -2745,9 +2772,11 @@ function bindEvents() {
   document.getElementById('auth-form')?.addEventListener('submit', handleAuthSubmit);
 
   document.getElementById('btn-role-switch-logout')?.addEventListener('click', async () => {
+    const targetRole = pendingSwitchRole || (currentUser?.role === 'tenant' ? 'landlord' : 'tenant');
+    pendingSwitchRole = null;
     closeModal('modal-role-notice');
     await handleLogout();
-    openModal('modal-login');
+    openAuthModalForRole(targetRole);
   });
   document.getElementById('btn-confirm-proceed')?.addEventListener('click', () => {
     const fn = confirmCallback;
@@ -2812,7 +2841,8 @@ function bindEvents() {
   document.querySelectorAll('[data-footer-pincode]').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (currentUser?.role === 'landlord') {
-        openRoleNotice('Log out of Landlord mode to browse Tenant listings.');
+        pendingSwitchRole = 'tenant';
+        openRoleNotice('Log out of Owner mode to browse Tenant listings.');
         return;
       }
       document.getElementById('search-area').value = '';
