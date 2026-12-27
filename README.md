@@ -13,7 +13,7 @@ Zero-brokerage, direct owner-to-tenant residential rental marketplace built with
 - **No public account enumeration:** The legacy `check_registration_allowed` RPC has been removed.
 - **Server-side pagination:** Public search/filter/sort queries use `.range()` (`PAGE_SIZE = 24`) with `{ count: 'exact' }` so listings do not hit Supabase's 1,000-row cap.
 - **Storage limits:** `property-photos` enforces a `2 MB` size limit and `image/jpeg`, `image/png`, `image/webp` allowlist at both bucket and RLS policy level.
-- **Self-service data deletion:** Signed-in users can delete their Owner2Tenant profile and cascading records from **Notifications → Delete Account** (blocked while an open moderation review exists).
+- **Self-service data deletion:** Signed-in users can delete their Owner2Tenant profile and cascading records, including uploaded photos, from **Notifications → Delete Account** (blocked while an open moderation review exists).
 
 ## Setup Guide (Clerk Core 3 + Supabase)
 
@@ -52,7 +52,7 @@ To ban and remove a confirmed offender (stores SHA-256 hashes of email/phone in 
 ```sql
 select public.admin_ban_and_remove_user('user_clerk_id_here', 'Confirmed broker spam');
 ```
-`admin_ban_and_remove_user` is revoked from `public`, `anon`, and `authenticated`.
+`admin_ban_and_remove_user` is revoked from `public`, `anon`, and `authenticated`. It does not remove uploaded photos: delete the user's folder in **Supabase Dashboard → Storage → property-photos** as well.
 
 ## Running the Automated Security Test Suite
 
@@ -60,9 +60,10 @@ select public.admin_ban_and_remove_user('user_clerk_id_here', 'Confirmed broker 
 
 ```bash
 docker run --rm -d --name o2t-pg-test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=o2t postgres:16
-# Load stub schema (anon/authenticated/service_role, auth.jwt/role, storage.buckets/objects/foldername/extension)
-# Load supabase/switch_to_clerk_auth.sql
-psql -v ON_ERROR_STOP=1 -U postgres -d o2t -f tests/security_test.sql
+# Wait a few seconds for Postgres to start, then load each file in order:
+for f in tests/supabase_stub.sql supabase/switch_to_clerk_auth.sql tests/security_test.sql; do
+  docker exec -i o2t-pg-test psql -v ON_ERROR_STOP=1 -U postgres -d o2t < "$f" || break
+done
 docker rm -f o2t-pg-test
 ```
 

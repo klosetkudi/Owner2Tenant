@@ -23,6 +23,7 @@ const KEYS = {
 
 const REVIEW_FLAG_THRESHOLD = 20;
 const PAGE_SIZE = 24;
+const PHOTO_BUCKET = 'property-photos';
 const MAX_PHOTO_BYTES = 2 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
@@ -66,6 +67,9 @@ let clerkInstance = null;
 let clerkInitPromise = null;
 let pendingClerkVerify = null;
 let lastProfileSyncError = '';
+let profileNeedsPhone = false; // signed in to Clerk, but the profile was rejected for its phone number
+let replacementPhone = '';
+let pendingPasswordReset = null;
 let clerkMinPasswordLength = 8;
 let clerkFallbackActive = false;
 let clerkListenerAttached = false;
@@ -85,8 +89,10 @@ function syncClerkPasswordHint(clerk) {
   );
   if (envMin > 0) {
     clerkMinPasswordLength = envMin;
-    const hint = document.getElementById('pw-min-hint');
-    if (hint) hint.textContent = `(min ${envMin} chars)`;
+    ['pw-min-hint', 'reset-pw-hint'].forEach((id) => {
+      const hint = document.getElementById(id);
+      if (hint) hint.textContent = `(min ${envMin} chars)`;
+    });
   }
 }
 
@@ -135,6 +141,12 @@ function ensureClerkLoaded() {
   return clerkInitPromise;
 }
 
+// Without a callback Clerk reloads the page to "/" after signing out, which discards
+// any message or sign-in dialog the app is about to show.
+async function signOutClerk() {
+  if (clerkInstance) await clerkInstance.signOut(() => {});
+}
+
 const isSupabaseConfigured = Boolean(
   supaCfg.url &&
   supaCfg.anonKey &&
@@ -163,6 +175,14 @@ const supa = isSupabaseConfigured
         : undefined
     )
   : null;
+
+// Browser-only demo storage is for local development without Supabase keys.
+// Anywhere else a missing backend must fail visibly, never pretend to save data.
+const isLocalHost = ['localhost', '127.0.0.1', '[::1]', ''].includes(window.location.hostname);
+const localDemo = !supa && !supaCfg.url && isLocalHost;
+const backendUnavailable = !supa && !localDemo;
+const BACKEND_UNAVAILABLE_MESSAGE =
+  'We could not connect to Owner2Tenant. Check your connection, turn off any script blocker for this site, then refresh the page.';
 
 // ==========================================================================
 // Security & Utility Helpers
@@ -234,6 +254,7 @@ function formatTimeLabel(isoOrText) {
 }
 
 function loadLocal(key, fallback) {
+  if (!localDemo) return fallback;
   try {
     const raw = localStorage.getItem(key);
     return raw ? JSON.parse(raw) : fallback;
@@ -243,6 +264,7 @@ function loadLocal(key, fallback) {
 }
 
 function saveLocal(key, data) {
+  if (!localDemo) return;
   try {
     localStorage.setItem(key, JSON.stringify(data));
   } catch {
@@ -369,6 +391,7 @@ function mapRequestRow(row, propertyMap) {
     propertyId: row.property_id,
     propertyTitle: prop ? prop.title : 'Listing',
     propertyLocality: prop ? `${prop.locality} (${prop.pincode})` : '',
+    ownerName: prop?.ownerName || '',
     ownerId: row.owner_id,
     tenantId: row.tenant_id,
     tenantName: row.tenant_name,
@@ -394,7 +417,7 @@ async function buildPropertyMetaMap(reqRows, baseList) {
   try {
     const { data: metaRows } = await supa
       .from('properties')
-      .select('id, title, locality, pincode')
+      .select('id, title, locality, pincode, owner_name')
       .in('id', missingIds);
     (metaRows || []).forEach((m) => {
       map.set(m.id, {
@@ -402,6 +425,7 @@ async function buildPropertyMetaMap(reqRows, baseList) {
         title: m.title,
         locality: m.locality,
         pincode: m.pincode,
+        ownerName: m.owner_name,
       });
     });
   } catch (err) {
@@ -658,6 +682,7 @@ async function refreshTenantData() {
 async function hydrateFromSupabase() {
   if (!supa) return;
   lastProfileSyncError = '';
+  profileNeedsPhone = false;
 
   let authUserId = null;
   let clerkUser = null;
@@ -704,7 +729,7 @@ async function hydrateFromSupabase() {
       );
       const rawName = String(pendingClerkVerify?.name || meta.full_name || clerkUser.fullName || email.split('@')[0] || 'User').trim();
       const safeName = rawName.length >= 2 ? rawName : 'User';
-      const phone = normalizePhone(pendingClerkVerify?.phone || meta.phone || '');
+      const phone = normalizePhone(replacementPhone || pendingClerkVerify?.phone || meta.phone || '');
       const rawRole = pendingClerkVerify?.role || meta.role || authContextRole || 'tenant';
       const safeRole = rawRole === 'landlord' ? 'landlord' : 'tenant';
 
@@ -728,8 +753,12 @@ async function hydrateFromSupabase() {
           lastProfileSyncError = 'Please verify your email address before completing registration.';
         } else if (errMsg.includes('cannot be registered') || errMsg.includes('permanently blocked')) {
           lastProfileSyncError = 'This account cannot be registered. Contact flatconnectio@gmail.com if you believe this is a mistake.';
-        } else if (errMsg.includes('mobile number already exists')) {
-          lastProfileSyncError = 'An account with this mobile number already exists. Please sign in instead.';
+        } else if (errMsg.includes('mobile number already exists') || errMsg.includes('idx_profiles_phone_unique')) {
+          profileNeedsPhone = true;
+          lastProfileSyncError = 'This mobile number is already used by another account. Enter a different number, or email flatconnectio@gmail.com if it is yours.';
+        } else if (errMsg.includes('valid mobile number')) {
+          profileNeedsPhone = true;
+          lastProfileSyncError = 'Enter a valid mobile number (10 to 15 digits) to finish setting up your account.';
         } else if (errMsg.includes('email already exists')) {
           lastProfileSyncError = 'An account with this email already exists. Please sign in instead.';
         } else if (errMsg.includes('invalid input syntax for type uuid')) {
@@ -737,11 +766,20 @@ async function hydrateFromSupabase() {
         } else {
           lastProfileSyncError = insertErr.message || 'Could not create profile in Supabase.';
         }
-        try {
-          if (clerkInstance) await clerkInstance.signOut();
-        } catch {}
+        // Keep the session when only the phone needs replacing, so the user can fix it.
+        if (!profileNeedsPhone) {
+          try {
+            if (clerkInstance) await signOutClerk();
+          } catch {}
+        }
       } else {
         prof = insertedProf;
+        if (replacementPhone && typeof clerkUser.update === 'function') {
+          clerkUser
+            .update({ unsafeMetadata: { ...meta, phone } })
+            .catch((err) => reportClientError('clerk-phone-sync', err));
+        }
+        replacementPhone = '';
       }
     }
 
@@ -779,7 +817,7 @@ async function hydrateFromSupabase() {
 function updateBackendStatusBanner() {
   const clearBtn = document.getElementById('footer-reset-demo-btn');
   if (!clearBtn) return;
-  clearBtn.classList.toggle('hidden', Boolean(supa));
+  clearBtn.classList.toggle('hidden', !localDemo);
 }
 
 // ==========================================================================
@@ -915,6 +953,13 @@ function closeModal(id) {
     if (!currentUser) pendingPropertyId = null;
     if (typeof hideVerifyStep === 'function') hideVerifyStep();
     pendingClerkVerify = null;
+    pendingPasswordReset = null;
+    replacementPhone = '';
+    if (profileNeedsPhone) {
+      // Abandoned phone step: sign out so the next sign-in starts cleanly and returns here.
+      profileNeedsPhone = false;
+      signOutClerk().catch((err) => reportClientError('sign-out', err));
+    }
   }
   if (id === 'modal-flag') flagPropertyId = null;
   if (id === 'modal-flag-tenant') flagTenantTarget = null;
@@ -1038,6 +1083,7 @@ function switchAuthTab(tab) {
     phoneGroup?.classList.add('hidden');
     if (phoneInput) phoneInput.required = false;
     pwInput.autocomplete = 'current-password';
+    document.getElementById('btn-forgot-password')?.classList.toggle('hidden', !isClerkConfigured);
   } else {
     signupBtn.classList.add('is-active');
     signupBtn.setAttribute('aria-selected', 'true');
@@ -1048,6 +1094,7 @@ function switchAuthTab(tab) {
     phoneGroup?.classList.remove('hidden');
     if (phoneInput) phoneInput.required = true;
     pwInput.autocomplete = 'new-password';
+    document.getElementById('btn-forgot-password')?.classList.add('hidden');
   }
   updateAuthModalLabels();
 }
@@ -1166,20 +1213,174 @@ function openClerkFallbackUI() {
   });
 }
 
+// Show exactly one step of the sign-in dialog
+function showAuthPanel(panelId) {
+  ['auth-form', 'auth-verify-form', 'auth-reset-form', 'auth-phone-form'].forEach((id) => {
+    document.getElementById(id)?.classList.toggle('hidden', id !== panelId);
+  });
+  document.querySelector('#modal-login .auth-tabs')?.classList.toggle('hidden', panelId !== 'auth-form');
+}
+
+function setFormError(id, msg) {
+  const box = document.getElementById(id);
+  if (!box) return;
+  box.textContent = msg || '';
+  box.classList.toggle('hidden', !msg);
+}
+
+// ---- Replace a rejected phone number (keeps the Clerk session) ----
+
+function showPhoneStep(message) {
+  if (document.getElementById('modal-login')?.classList.contains('hidden')) openModal('modal-login');
+  showAuthPanel('auth-phone-form');
+  setFormError('phone-fix-error', message);
+  document.getElementById('auth-modal-title').textContent = 'Update Mobile Number';
+  setTimeout(() => document.getElementById('phone-fix-input')?.focus(), 60);
+}
+
+async function handlePhoneFixSubmit(e) {
+  e.preventDefault();
+  const phone = normalizePhone(document.getElementById('phone-fix-input').value);
+  if (phone.length < 10 || phone.length > 15) {
+    setFormError('phone-fix-error', 'Please enter a valid mobile number (10 to 15 digits).');
+    return;
+  }
+  const submitBtn = document.getElementById('phone-fix-submit-btn');
+  submitBtn.disabled = true;
+  try {
+    replacementPhone = phone;
+    const role = pendingClerkVerify?.role || clerkInstance?.user?.unsafeMetadata?.role || authContextRole;
+    if (await finishAuthenticatedFlow(role)) document.getElementById('auth-phone-form').reset();
+  } catch (err) {
+    reportClientError('phone-fix', err);
+    setFormError('phone-fix-error', 'Could not save your number. Please try again.');
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+// ---- Forgot password (Clerk emailed code) ----
+
+async function sendPasswordResetCode(email) {
+  const clerk = await ensureClerkLoaded();
+  if (!clerk) throw new Error('Authentication service could not load. Please refresh the page and try again.');
+  await clerk.client.signIn.create({ strategy: 'reset_password_email_code', identifier: email });
+}
+
+async function handleForgotPassword() {
+  if (backendUnavailable) {
+    showAuthError(BACKEND_UNAVAILABLE_MESSAGE);
+    return;
+  }
+  const email = normalizeEmail(document.getElementById('login-email').value);
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    showAuthError('Enter your email address above, then choose "Forgot password?" again.');
+    document.getElementById('login-email').focus();
+    return;
+  }
+  const btn = document.getElementById('btn-forgot-password');
+  btn.disabled = true;
+  hideAuthError();
+  try {
+    await sendPasswordResetCode(email);
+    pendingPasswordReset = { email, role: authContextRole };
+    document.getElementById('auth-reset-form').reset();
+    setFormError('reset-error', '');
+    document.getElementById('reset-notice-text').textContent =
+      `We sent a reset code to ${email}. Enter it below with your new password.`;
+    document.getElementById('auth-modal-title').textContent = 'Reset Password';
+    showAuthPanel('auth-reset-form');
+    document.getElementById('reset-code').focus();
+  } catch (err) {
+    showAuthError(formatClerkError(err));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleResendResetCode() {
+  if (!pendingPasswordReset) return;
+  const btn = document.getElementById('btn-resend-reset');
+  btn.disabled = true;
+  try {
+    await sendPasswordResetCode(pendingPasswordReset.email);
+    setFormError('reset-error', '');
+    showToast('Reset code resent to your email.', 'success');
+  } catch (err) {
+    setFormError('reset-error', formatClerkError(err));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handlePasswordResetSubmit(e) {
+  e.preventDefault();
+  if (!pendingPasswordReset) return;
+  const { email, role } = pendingPasswordReset;
+  const code = document.getElementById('reset-code').value.replace(/\D/g, '');
+  const password = document.getElementById('reset-password').value;
+  if (code.length < 6) {
+    setFormError('reset-error', 'Please enter the 6-digit code sent to your email.');
+    return;
+  }
+  if (password.length < clerkMinPasswordLength) {
+    setFormError('reset-error', `Password must be at least ${clerkMinPasswordLength} characters long.`);
+    return;
+  }
+  const submitBtn = document.getElementById('reset-submit-btn');
+  submitBtn.disabled = true;
+  setFormError('reset-error', '');
+  try {
+    const clerk = await ensureClerkLoaded();
+    if (!clerk) throw new Error('Authentication service could not load. Please refresh the page and try again.');
+    let res = clerk.client.signIn;
+    // If the code was accepted but the password was rejected, only the password is still needed.
+    if (res.status !== 'needs_new_password') {
+      res = await res.attemptFirstFactor({ strategy: 'reset_password_email_code', code, password });
+    }
+    if (res.status === 'needs_new_password') res = await res.resetPassword({ password });
+
+    if (res.status === 'complete') {
+      await clerk.setActive({ session: getClerkSessionId(res, clerk) });
+      pendingPasswordReset = null;
+      document.getElementById('auth-reset-form').reset();
+      await finishAuthenticatedFlow(role);
+      return;
+    }
+    if (await startEmailSecondFactor(res, clerk, email, role)) {
+      pendingPasswordReset = null;
+      return;
+    }
+    setFormError('reset-error', `Additional verification is required to sign in (status: ${res.status || 'unknown'}).`);
+  } catch (err) {
+    setFormError('reset-error', formatClerkError(err));
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+// Returns true when an emailed second-factor code was sent and the code step is showing
+async function startEmailSecondFactor(res, clerk, email, role) {
+  if (res.status !== 'needs_second_factor' && res.status !== 'needs_client_trust') return false;
+  const factor = (res.supportedSecondFactors || []).find((f) => f.strategy === 'email_code');
+  if (!factor) return false;
+  await clerk.client.signIn.prepareSecondFactor({
+    strategy: 'email_code',
+    emailAddressId: factor.emailAddressId,
+  });
+  showVerifyStep({ mode: 'signin', email, role, emailAddressId: factor.emailAddressId });
+  return true;
+}
+
 function showVerifyStep(meta) {
   pendingClerkVerify = meta;
-  const authForm = document.getElementById('auth-form');
-  const tabs = document.querySelector('#modal-login .auth-tabs');
-  const verifyForm = document.getElementById('auth-verify-form');
   const noticeEl = document.getElementById('verify-notice-text');
   const codeInput = document.getElementById('verify-code');
   const errBox = document.getElementById('verify-error');
   const titleEl = document.getElementById('auth-modal-title');
   const submitBtn = document.getElementById('verify-submit-btn');
 
-  if (authForm) authForm.classList.add('hidden');
-  if (tabs) tabs.classList.add('hidden');
-  if (verifyForm) verifyForm.classList.remove('hidden');
+  showAuthPanel('auth-verify-form');
   showClerkSecurityFallback(false);
   if (errBox) {
     errBox.textContent = '';
@@ -1197,13 +1398,8 @@ function showVerifyStep(meta) {
 }
 
 function hideVerifyStep() {
-  const authForm = document.getElementById('auth-form');
-  const tabs = document.querySelector('#modal-login .auth-tabs');
-  const verifyForm = document.getElementById('auth-verify-form');
   const errBox = document.getElementById('verify-error');
-  if (verifyForm) verifyForm.classList.add('hidden');
-  if (authForm) authForm.classList.remove('hidden');
-  if (tabs) tabs.classList.remove('hidden');
+  showAuthPanel('auth-form');
   showClerkSecurityFallback(false);
   if (errBox) {
     errBox.textContent = '';
@@ -1221,6 +1417,10 @@ function showVerifyError(msg) {
 
 async function finishAuthenticatedFlow(expectedRole) {
   await hydrateFromSupabase();
+  if (profileNeedsPhone) {
+    showPhoneStep(lastProfileSyncError);
+    return false;
+  }
   if (lastProfileSyncError) {
     showAuthError(lastProfileSyncError);
     hideVerifyStep();
@@ -1234,7 +1434,7 @@ async function finishAuthenticatedFlow(expectedRole) {
   if (currentUser.role !== expectedRole) {
     const expected = displayRoleLabel(currentUser.role);
     if (isClerkConfigured && clerkInstance) {
-      await clerkInstance.signOut();
+      await signOutClerk();
     } else if (supa) {
       await supa.auth.signOut();
     }
@@ -1417,6 +1617,10 @@ async function handleResendVerifyCode() {
 
 async function handleAuthSubmit(e) {
   e.preventDefault();
+  if (backendUnavailable) {
+    showAuthError(BACKEND_UNAVAILABLE_MESSAGE);
+    return;
+  }
   const submitBtn = document.getElementById('auth-submit-btn');
   const name = document.getElementById('login-name').value.trim();
   const email = normalizeEmail(document.getElementById('login-email').value);
@@ -1512,22 +1716,7 @@ async function handleAuthSubmit(e) {
             return;
           }
 
-          if (signInRes.status === 'needs_second_factor' || signInRes.status === 'needs_client_trust') {
-            const emailFactor = (signInRes.supportedSecondFactors || []).find((f) => f.strategy === 'email_code');
-            if (emailFactor) {
-              await clerk.client.signIn.prepareSecondFactor({
-                strategy: 'email_code',
-                emailAddressId: emailFactor.emailAddressId,
-              });
-              showVerifyStep({
-                mode: 'signin',
-                email,
-                role,
-                emailAddressId: emailFactor.emailAddressId,
-              });
-              return;
-            }
-          }
+          if (await startEmailSecondFactor(signInRes, clerk, email, role)) return;
 
           if (signInRes.status === 'needs_protect_check' || signInRes.protectCheck) {
             showAuthError('Security check required to sign in. Please refresh and try again.');
@@ -1662,7 +1851,7 @@ async function handleLogout() {
   if (supa) {
     if (isClerkConfigured && clerkInstance) {
       try {
-        await clerkInstance.signOut();
+        await signOutClerk();
       } catch {}
     } else {
       await supa.auth.signOut();
@@ -1690,6 +1879,8 @@ async function handleLogout() {
   closeModal('modal-flag-tenant');
   closeModal('modal-email-log');
   renderAuthNav();
+  // Owners never load the public list on refresh, so fetch it now
+  if (supa) await loadPublicListings({ reset: true });
   switchMode('tenant');
   showToast('Logged out successfully.', 'info');
 }
@@ -1901,6 +2092,17 @@ function renderListings() {
   const resetBtn = document.getElementById('btn-reset-filters');
   const countEl = document.getElementById('results-count');
   if (!grid || !empty || !countEl) return;
+
+  if (backendUnavailable) {
+    countEl.textContent = 'Listings unavailable';
+    grid.innerHTML = '';
+    empty.classList.remove('hidden');
+    emptyTitle.textContent = 'Could not load listings';
+    emptyDesc.textContent = BACKEND_UNAVAILABLE_MESSAGE;
+    resetBtn.classList.add('hidden');
+    updateLoadMoreUI();
+    return;
+  }
 
   updateLocalityPills();
   const filtered = supa ? listings : getFilteredListings();
@@ -2574,7 +2776,7 @@ function openMyRequestsDrawer() {
         const prop = listings.find((x) => x.id === r.propertyId);
         const displayStatus = tenantVisibleStatus(r.status);
         const badgeClass = displayStatus === 'Accepted' ? 'accepted' : displayStatus === 'Pending' ? 'pending' : 'declined';
-        const unlocked = displayStatus === 'Accepted' ? getUnlockedContact(prop) : null;
+        const unlocked = displayStatus === 'Accepted' ? getUnlockedContact(prop || { id: r.propertyId }) : null;
         return `
           <div class="tenant-req-card">
             <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
@@ -2586,11 +2788,11 @@ function openMyRequestsDrawer() {
             </div>
             <p style="margin:10px 0 0; font-size:0.8125rem; color:var(--ink-secondary); font-style:italic;">"${escapeHtml(r.note)}"</p>
             ${
-              unlocked && prop
+              unlocked
                 ? `
                   <div class="unlocked-box" style="margin-top:12px;">
                     <div class="unlocked-title">Owner Contact Unlocked</div>
-                    <strong>${escapeHtml(prop.ownerName)}</strong>
+                    <strong>${escapeHtml(prop?.ownerName || r.ownerName || 'Owner')}</strong>
                     <div class="contact-link-row">
                       <a class="contact-link" href="mailto:${escapeHtml(unlocked.ownerEmail)}">${escapeHtml(unlocked.ownerEmail)}</a>
                       <button type="button" class="copy-mini" data-copy="${escapeHtml(unlocked.ownerEmail)}">Copy</button>
@@ -2772,6 +2974,40 @@ function handlePhotoFileChange(e) {
   reader.readAsDataURL(file);
 }
 
+// Storage path of a photo this owner uploaded, or '' for external/pasted URLs
+function ownedPhotoPath(url) {
+  if (!supa || !url || !currentUser) return '';
+  const base = supa.storage.from(PHOTO_BUCKET).getPublicUrl('').data.publicUrl.replace(/\/*$/, '/');
+  if (!url.startsWith(base)) return '';
+  const path = decodeURIComponent(url.slice(base.length).split('?')[0]);
+  return path.startsWith(`${currentUser.id}/`) ? path : '';
+}
+
+async function removePhotos(paths) {
+  try {
+    const { data, error } = await supa.storage.from(PHOTO_BUCKET).remove(paths);
+    if (error) throw error;
+    // Storage reports success with an empty list when nothing was actually deleted
+    return (data || []).length > 0;
+  } catch (err) {
+    reportClientError('photo-delete', err);
+    return false;
+  }
+}
+
+// Returns true only once the owner's photo folder is confirmed empty
+async function removeAllPhotos(userId) {
+  for (;;) {
+    const { data, error } = await supa.storage.from(PHOTO_BUCKET).list(userId, { limit: 100 });
+    if (error) {
+      reportClientError('photo-list', error);
+      return false;
+    }
+    if (!data || data.length === 0) return true;
+    if (!(await removePhotos(data.map((f) => `${userId}/${f.name}`)))) return false;
+  }
+}
+
 async function handlePublishProperty(e) {
   e.preventDefault();
   const errBox = document.getElementById('lp-error');
@@ -2820,8 +3056,9 @@ async function handlePublishProperty(e) {
     errBox.classList.remove('hidden');
     return;
   }
-  if (ownerPhone.replace(/\D/g, '').length < 10) {
-    errBox.textContent = 'Enter a valid private phone number (10+ digits).';
+  const contactPhone = normalizePhone(ownerPhone);
+  if (contactPhone.length < 10 || contactPhone.length > 15) {
+    errBox.textContent = 'Enter one valid private phone number (10 to 15 digits).';
     errBox.classList.remove('hidden');
     return;
   }
@@ -2836,6 +3073,7 @@ async function handlePublishProperty(e) {
     let finalPhoto = sanitizePhotoUrl(rawPhotoUrl) || uploadedPhotoDataUrl || '';
 
     if (supa) {
+      let uploadedPath = '';
       if (uploadedPhotoFile) {
         const ext = uploadedPhotoFile.name.split('.').pop()?.toLowerCase() || 'jpg';
         const filePath = `${currentUser.id}/${Date.now()}.${ext}`;
@@ -2847,9 +3085,17 @@ async function handlePublishProperty(e) {
           errBox.classList.remove('hidden');
           return;
         }
+        uploadedPath = filePath;
         const { data: pubData } = supa.storage.from('property-photos').getPublicUrl(filePath);
         finalPhoto = pubData?.publicUrl || '';
       }
+
+      const failPublish = async (err) => {
+        if (uploadedPath) await removePhotos([uploadedPath]);
+        reportClientError('publish-listing', err);
+        errBox.textContent = err?.message || 'Could not publish property.';
+        errBox.classList.remove('hidden');
+      };
 
       const { data: insertedProp, error: insertErr } = await supa
         .from('properties')
@@ -2881,8 +3127,7 @@ async function handlePublishProperty(e) {
         .single();
 
       if (insertErr || !insertedProp) {
-        errBox.textContent = insertErr?.message || 'Could not publish property.';
-        errBox.classList.remove('hidden');
+        await failPublish(insertErr);
         return;
       }
 
@@ -2894,8 +3139,15 @@ async function handlePublishProperty(e) {
       });
 
       if (contactErr) {
-        errBox.textContent = 'Listing saved, but private contact failed: ' + contactErr.message;
-        errBox.classList.remove('hidden');
+        // Never leave a live listing that has no contact
+        const { error: undoErr } = await supa.from('properties').delete().eq('id', insertedProp.id);
+        await failPublish(contactErr);
+        if (undoErr) {
+          errBox.textContent += ' The listing was saved without a contact: delete it from My Listings, then try again.';
+          await refreshOwnerData();
+          renderLandlordListings();
+          updateBadges();
+        }
         return;
       }
 
@@ -3066,12 +3318,16 @@ function deleteListing(id) {
     `Permanently remove "${prop.title}"? This will also remove pending visit requests for it.`,
     'Delete Listing',
     async () => {
+      let photoLeft = false;
       if (supa) {
         const { error } = await supa.from('properties').delete().eq('id', id);
         if (error) {
           showToast('Delete failed: ' + error.message, 'error');
           return;
         }
+        const photoPath = ownedPhotoPath(prop.photo);
+        const stillUsed = ownerListings.some((p) => p.id !== id && p.photo === prop.photo);
+        if (photoPath && !stillUsed) photoLeft = !(await removePhotos([photoPath]));
         await refreshOwnerData();
       } else {
         listings = listings.filter((p) => p.id !== id);
@@ -3086,7 +3342,12 @@ function deleteListing(id) {
       renderLandlordListings();
       renderLandlordInbox();
       updateBadges();
-      showToast('Listing removed.', 'info');
+      showToast(
+        photoLeft
+          ? 'Listing removed, but its photo could not be deleted. Email flatconnectio@gmail.com to have it removed.'
+          : 'Listing removed.',
+        photoLeft ? 'error' : 'info'
+      );
     }
   );
 }
@@ -3150,6 +3411,8 @@ function handleDeleteAccount() {
             showToast(error.message || 'Could not delete account right now.', 'error');
             return;
           }
+          // Needs the session, so it must run before the sign-in identity is deleted
+          const photosDeleted = currentUser.role !== 'landlord' || (await removeAllPhotos(currentUser.id));
           let clerkDeleted = false;
           if (isClerkConfigured && clerkInstance?.user) {
             try {
@@ -3157,7 +3420,7 @@ function handleDeleteAccount() {
               clerkDeleted = true;
             } catch {
               try {
-                await clerkInstance.signOut();
+                await signOutClerk();
               } catch {}
             }
           } else {
@@ -3184,6 +3447,9 @@ function handleDeleteAccount() {
               : 'Your Owner2Tenant data was deleted. Email flatconnectio@gmail.com if you also want your sign-in identity removed.',
             'info'
           );
+          if (!photosDeleted) {
+            showToast('Some uploaded photos could not be deleted. Email flatconnectio@gmail.com to have them removed.', 'error');
+          }
         } else {
           const uid = currentUser.id;
           const ownedIds = new Set(listings.filter((p) => p.ownerId === uid).map((p) => p.id));
@@ -3217,7 +3483,7 @@ function handleDeleteAccount() {
 }
 
 function clearLocalBrowserData() {
-  if (supa) return;
+  if (!localDemo) return;
   openConfirmModal(
     'Clear Local Data',
     'Remove all locally saved accounts, listings, requests, and notifications from this browser?',
@@ -3362,6 +3628,14 @@ function bindEvents() {
     pendingClerkVerify = null;
     hideVerifyStep();
   });
+  document.getElementById('btn-forgot-password')?.addEventListener('click', handleForgotPassword);
+  document.getElementById('auth-reset-form')?.addEventListener('submit', handlePasswordResetSubmit);
+  document.getElementById('btn-resend-reset')?.addEventListener('click', handleResendResetCode);
+  document.getElementById('btn-reset-back')?.addEventListener('click', () => {
+    pendingPasswordReset = null;
+    hideVerifyStep();
+  });
+  document.getElementById('auth-phone-form')?.addEventListener('submit', handlePhoneFixSubmit);
   document.getElementById('btn-verify-clerk-ui')?.addEventListener('click', openClerkFallbackUI);
   document.getElementById('btn-resend-verify')?.addEventListener('click', handleResendVerifyCode);
 
@@ -3466,8 +3740,10 @@ window.addEventListener('DOMContentLoaded', async () => {
   bindEvents();
   updateBackendStatusBanner();
   renderCategoryChips();
+  document.getElementById('btn-forgot-password')?.classList.toggle('hidden', !isClerkConfigured);
   await hydrateFromSupabase();
   renderAuthNav();
+  if (profileNeedsPhone) showPhoneStep(lastProfileSyncError);
 
   // Restore Owner dashboard on refresh if signed in as an owner
   if (currentUser?.role === 'landlord') {

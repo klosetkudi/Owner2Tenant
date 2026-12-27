@@ -664,6 +664,8 @@
             </div>
           </div>
 
+          <button type="button" id="btn-forgot-password" class="footer-contact-link hidden" style="background:none; border:0; padding:0; cursor:pointer; font:inherit; font-size:0.8125rem;">Forgot password?</button>
+
           <div id="clerk-captcha"></div>
 
           <button type="submit" id="auth-submit-btn" class="btn btn-primary btn-block">
@@ -700,6 +702,35 @@
             <button type="button" id="btn-verify-back" class="btn btn-outline btn-sm">Back</button>
             <button type="button" id="btn-resend-verify" class="btn btn-outline btn-sm">Resend Code</button>
           </div>
+        </form>
+
+        <!-- Forgot password: emailed code + new password -->
+        <form id="auth-reset-form" class="space-y-md hidden" novalidate>
+          <div class="notice-box brand"><span id="reset-notice-text"></span></div>
+          <div id="reset-error" class="notice-box error hidden" role="alert"></div>
+          <div>
+            <label for="reset-code" class="field-label">Reset Code *</label>
+            <input required id="reset-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" class="field-control" placeholder="Enter 6-digit code" />
+          </div>
+          <div>
+            <label for="reset-password" class="field-label">New Password * <span id="reset-pw-hint" class="field-hint">(min 8 chars)</span></label>
+            <input required id="reset-password" type="password" autocomplete="new-password" class="field-control" placeholder="Enter a new password" />
+          </div>
+          <button type="submit" id="reset-submit-btn" class="btn btn-primary btn-block">Set New Password &amp; Sign In</button>
+          <div class="flex-row" style="justify-content:space-between;">
+            <button type="button" id="btn-reset-back" class="btn btn-outline btn-sm">Back</button>
+            <button type="button" id="btn-resend-reset" class="btn btn-outline btn-sm">Resend Code</button>
+          </div>
+        </form>
+
+        <!-- Shown when the profile was rejected because of its phone number -->
+        <form id="auth-phone-form" class="space-y-md hidden" novalidate>
+          <div id="phone-fix-error" class="notice-box error hidden" role="alert"></div>
+          <div>
+            <label for="phone-fix-input" class="field-label">Mobile Number * <span class="field-hint">(kept private)</span></label>
+            <input required id="phone-fix-input" type="tel" autocomplete="tel" maxlength="16" inputmode="tel" class="field-control" placeholder="e.g., 98201 44510" />
+          </div>
+          <button type="submit" id="phone-fix-submit-btn" class="btn btn-primary btn-block">Save &amp; Continue</button>
         </form>
       </div>
     </div>
@@ -769,7 +800,7 @@
       <div id="modal-delete-account-box" class="danger-account-box hidden">
         <div class="danger-account-copy">
           <strong>Delete My Account &amp; Data</strong>
-          Removes your Owner2Tenant profile, listings, contacts, requests, and notifications (blocked while a moderation review is open).
+          Removes your Owner2Tenant profile, listings, uploaded photos, contacts, requests, and notifications (blocked while a moderation review is open).
         </div>
         <button id="btn-delete-account" type="button" class="btn btn-danger-solid btn-sm">Delete Account</button>
       </div>
@@ -978,9 +1009,9 @@
         <h4>2. Why We Collect It &amp; Consent</h4>
         <p>We process this data strictly with your consent when you sign up or submit a form to connect direct owners and tenants, keep owner phone numbers private until a request is accepted, and prevent broker spam or repeat banned accounts. We do not sell personal data.</p>
         <h4>3. Who Can See Your Contact Details</h4>
-        <p>Owner phone numbers and email addresses are never shown publicly. They are shared only with a signed-in tenant after the owner explicitly accepts that tenant's visit request. Moderation flags are private and never reveal the reporter's identity to the other party.</p>
+        <p>Owner phone numbers and email addresses are never shown publicly. They are shared only with a signed-in tenant after the owner explicitly accepts that tenant's visit request. When a tenant submits a visit request, their name, email address, and request details are shared with that listing's owner straight away, before it is accepted. Moderation flags are private and never reveal the reporter's identity to the other party.</p>
         <h4>4. Data Retention, Correction &amp; Deletion</h4>
-        <p>You can delete your account and associated listings, contacts, visit requests, and notifications anytime from <strong>Notifications → Delete Account</strong> (unless an active moderation review is open). Banned account identifiers are stored solely as one-way SHA-256 hashes. To withdraw consent, request a copy/correction of your data, or file a privacy grievance, email <a class="footer-contact-link" href="mailto:flatconnectio@gmail.com">flatconnectio@gmail.com</a>.</p>
+        <p>You can delete your account and associated listings, uploaded photos, contacts, visit requests, and notifications anytime from <strong>Notifications → Delete Account</strong> (unless an active moderation review is open). Banned account identifiers are stored solely as one-way SHA-256 hashes. To withdraw consent, request a copy/correction of your data, or file a privacy grievance, email <a class="footer-contact-link" href="mailto:flatconnectio@gmail.com">flatconnectio@gmail.com</a>.</p>
       </div>
     </div>
   </div>
