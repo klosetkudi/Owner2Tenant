@@ -817,7 +817,8 @@ async function hydrateFromSupabase() {
 function updateBackendStatusBanner() {
   const clearBtn = document.getElementById('footer-reset-demo-btn');
   if (!clearBtn) return;
-  clearBtn.classList.toggle('hidden', !localDemo);
+  const target = clearBtn.closest('li') || clearBtn;
+  target.classList.toggle('hidden', !localDemo);
 }
 
 // ==========================================================================
@@ -2018,16 +2019,6 @@ function renderCategoryChips() {
   }).join('');
 }
 
-function updateLocalityPills() {
-  const currentPin = document.getElementById('search-pincode').value.replace(/\D/g, '').trim();
-  const currentArea = document.getElementById('search-area').value.trim().toLowerCase();
-  document.querySelectorAll('#popular-localities .locality-pill').forEach((btn) => {
-    const pinMatch = currentPin && btn.dataset.pincode === currentPin;
-    const areaMatch = !currentPin && currentArea && String(btn.dataset.area || '').toLowerCase() === currentArea;
-    btn.classList.toggle('is-active', Boolean(pinMatch || areaMatch));
-  });
-}
-
 function getFilteredListings() {
   const areaQuery = document.getElementById('search-area').value.trim().toLowerCase();
   const pinQuery = document.getElementById('search-pincode').value.replace(/\D/g, '').trim();
@@ -2104,7 +2095,6 @@ function renderListings() {
     return;
   }
 
-  updateLocalityPills();
   const filtered = supa ? listings : getFilteredListings();
   const f = getSearchFilters();
   const filteredActive = hasActiveFilters(f);
@@ -3569,13 +3559,6 @@ function bindEvents() {
     if (supa && hasMoreListings && !isLoadingListings) loadPublicListings({ reset: false });
   });
 
-  document.getElementById('popular-localities')?.addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-pincode]');
-    if (!btn) return;
-    document.getElementById('search-area').value = btn.dataset.area || '';
-    document.getElementById('search-pincode').value = btn.dataset.pincode || '';
-    triggerListingsSearch();
-  });
   document.getElementById('category-chips')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-category]');
     if (!btn) return;
