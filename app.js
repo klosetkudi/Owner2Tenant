@@ -176,6 +176,18 @@ const supa = isSupabaseConfigured
     )
   : null;
 
+// Read-only anonymous client used ONLY for public Available listings & aggregate flag counts
+// so initial page load never waits for Clerk JS to download and initialize.
+const supaPublic = isSupabaseConfigured && isClerkConfigured
+  ? window.supabase.createClient(supaCfg.url, supaCfg.anonKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    })
+  : supa;
+
 // Browser-only demo storage is for local development without Supabase keys.
 // Anywhere else a missing backend must fail visibly, never pretend to save data.
 const isLocalHost = ['localhost', '127.0.0.1', '[::1]', ''].includes(window.location.hostname);
@@ -435,9 +447,10 @@ async function buildPropertyMetaMap(reqRows, baseList) {
 }
 
 async function refreshFlagCounts() {
-  if (!supa) return;
+  const db = supaPublic || supa;
+  if (!db) return;
   try {
-    const { data: countRows, error: countErr } = await supa.rpc('get_property_flag_counts');
+    const { data: countRows, error: countErr } = await db.rpc('get_property_flag_counts');
     if (!countErr && Array.isArray(countRows)) {
       const next = {};
       countRows.forEach((row) => {
@@ -477,7 +490,8 @@ function hasActiveFilters(f) {
 }
 
 async function loadPublicListings({ reset = true } = {}) {
-  if (!supa) {
+  const db = supaPublic || supa;
+  if (!db) {
     renderListings();
     return;
   }
@@ -490,7 +504,7 @@ async function loadPublicListings({ reset = true } = {}) {
   updateLoadMoreUI();
 
   try {
-    let query = supa
+    let query = db
       .from('properties')
       .select('*', { count: 'exact' })
       .eq('status', 'Available');
@@ -525,7 +539,8 @@ async function loadPublicListings({ reset = true } = {}) {
     else if (f.sort === 'area_desc') query = query.order('area_sqft', { ascending: false }).order('created_at', { ascending: false });
     else query = query.order('created_at', { ascending: false });
 
-    const { data: propRows, count, error } = await query.range(from, to);
+    const flagsPromise = reset ? refreshFlagCounts() : Promise.resolve();
+    const [{ data: propRows, count, error }] = await Promise.all([query.range(from, to), flagsPromise]);
     if (seq !== listingsQuerySeq) return;
 
     if (error) {
@@ -548,8 +563,6 @@ async function loadPublicListings({ reset = true } = {}) {
     if (!hasActiveFilters(f)) availableTotalCount = listingsTotalCount;
     else if (listingsTotalCount > 0) availableTotalCount = Math.max(availableTotalCount, listingsTotalCount);
     hasMoreListings = listings.length < listingsTotalCount;
-
-    if (reset) await refreshFlagCounts();
   } finally {
     if (seq === listingsQuerySeq) {
       isLoadingListings = false;
@@ -679,7 +692,7 @@ async function refreshTenantData() {
   }
 }
 
-async function hydrateFromSupabase() {
+async function hydrateFromSupabase({ skipPublicListings = false } = {}) {
   if (!supa) return;
   lastProfileSyncError = '';
   profileNeedsPhone = false;
@@ -807,7 +820,9 @@ async function hydrateFromSupabase() {
   if (currentUser?.role === 'landlord') {
     await refreshOwnerData();
   } else {
-    await loadPublicListings({ reset: true });
+    if (!skipPublicListings) {
+      await loadPublicListings({ reset: true });
+    }
     if (currentUser?.role === 'tenant') {
       await refreshTenantData();
     }
@@ -3724,7 +3739,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   updateBackendStatusBanner();
   renderCategoryChips();
   document.getElementById('btn-forgot-password')?.classList.toggle('hidden', !isClerkConfigured);
-  await hydrateFromSupabase();
+  const publicListingsPromise = supa ? loadPublicListings({ reset: true }) : Promise.resolve();
+  await hydrateFromSupabase({ skipPublicListings: true });
   renderAuthNav();
   if (profileNeedsPhone) showPhoneStep(lastProfileSyncError);
 
@@ -3735,4 +3751,5 @@ window.addEventListener('DOMContentLoaded', async () => {
     renderListings();
     updateBadges();
   }
+  await publicListingsPromise;
 });
